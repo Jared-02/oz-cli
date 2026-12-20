@@ -1,3 +1,4 @@
+// Modified for oz.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { makeTempDir } from "./helpers.mjs";
-import { resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/oz/scripts/lib/state.mjs";
 
 test("resolveStateDir uses a temp-backed per-workspace directory", () => {
   const workspace = makeTempDir();
@@ -66,7 +67,6 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
     `${JSON.stringify(
       {
         version: 1,
-        config: { stopReviewGate: false },
         jobs
       },
       null,
@@ -77,7 +77,6 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
 
   saveState(workspace, {
     version: 1,
-    config: { stopReviewGate: false },
     jobs
   });
 

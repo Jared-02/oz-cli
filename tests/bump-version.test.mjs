@@ -1,3 +1,4 @@
+// Modified for oz.
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -22,22 +23,22 @@ function makeVersionFixture() {
   const root = makeTempDir();
 
   writeJson(path.join(root, "package.json"), {
-    name: "@openai/codex-plugin-cc",
+    name: "oz-cli",
     version: "1.0.2"
   });
   writeJson(path.join(root, "package-lock.json"), {
-    name: "@openai/codex-plugin-cc",
+    name: "oz-cli",
     version: "1.0.2",
     lockfileVersion: 3,
     packages: {
       "": {
-        name: "@openai/codex-plugin-cc",
+        name: "oz-cli",
         version: "1.0.2"
       }
     }
   });
-  writeJson(path.join(root, "plugins", "codex", ".claude-plugin", "plugin.json"), {
-    name: "codex",
+  writeJson(path.join(root, "plugins", "oz", ".claude-plugin", "plugin.json"), {
+    name: "oz",
     version: "1.0.2"
   });
   writeJson(path.join(root, ".claude-plugin", "marketplace.json"), {
@@ -46,7 +47,7 @@ function makeVersionFixture() {
     },
     plugins: [
       {
-        name: "codex",
+        name: "oz",
         version: "1.0.2"
       }
     ]
@@ -66,7 +67,7 @@ test("bump-version updates every release manifest", () => {
   assert.equal(readJson(path.join(root, "package.json")).version, "1.2.3");
   assert.equal(readJson(path.join(root, "package-lock.json")).version, "1.2.3");
   assert.equal(readJson(path.join(root, "package-lock.json")).packages[""].version, "1.2.3");
-  assert.equal(readJson(path.join(root, "plugins", "codex", ".claude-plugin", "plugin.json")).version, "1.2.3");
+  assert.equal(readJson(path.join(root, "plugins", "oz", ".claude-plugin", "plugin.json")).version, "1.2.3");
   assert.equal(readJson(path.join(root, ".claude-plugin", "marketplace.json")).metadata.version, "1.2.3");
   assert.equal(readJson(path.join(root, ".claude-plugin", "marketplace.json")).plugins[0].version, "1.2.3");
 });
@@ -74,7 +75,7 @@ test("bump-version updates every release manifest", () => {
 test("bump-version check mode reports stale metadata", () => {
   const root = makeVersionFixture();
   writeJson(path.join(root, "package.json"), {
-    name: "@openai/codex-plugin-cc",
+    name: "oz-cli",
     version: "1.0.3"
   });
 
@@ -83,6 +84,6 @@ test("bump-version check mode reports stale metadata", () => {
   });
 
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /plugins\/codex\/\.claude-plugin\/plugin\.json version/);
+  assert.match(result.stderr, /plugins\/oz\/\.claude-plugin\/plugin\.json version/);
   assert.match(result.stderr, /\.claude-plugin\/marketplace\.json metadata\.version/);
 });

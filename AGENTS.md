@@ -4,7 +4,7 @@ oz lets one coding agent hand work to another: today, Claude Code delegating to 
 
 ## Where the repository stands
 
-This repository began as a copy of `openai/codex-plugin-cc` (git remote `upstream`) and is being rebuilt into oz. The code under `plugins/codex/` is still the upstream plugin under its old names. `docs/prd.md`, written in Chinese, describes the target, and its §7 says what happens to each upstream module: kept, reworked, or removed. Until a module has been migrated it will disagree with the PRD in places. The PRD is the target and the existing code is the starting point, so match new work to the PRD rather than to the upstream code around it.
+This repository began as a copy of `openai/codex-plugin-cc` (git remote `upstream`) and is being rebuilt into oz. The plugin now lives under `plugins/oz/`. Its runtime still uses the upstream companion while the core is being rebuilt. `docs/prd.md`, written in Chinese, describes the target, and its §7 says what happens to each upstream module: kept, reworked, or removed. Until a module has been migrated it will disagree with the PRD in places. The PRD is the target and the existing code is the starting point, so match new work to the PRD rather than to the upstream code around it.
 
 The PRD is long. Its principles (§2) and its scope and non-goals (§3) bear on every change; for the rest, read the sections your change touches. §9 lists the acceptance criteria that define when the rebuild is done. When a change implements part of it, say in your summary which criteria it covers and which tests show it.
 
@@ -26,7 +26,7 @@ Some of these run against the instincts of a careful engineer, which is why they
 
 ## Facts about Codex
 
-The protocol's shapes come from the TypeScript types the Codex CLI generates: `npm run build` writes them to `plugins/codex/.generated/app-server-types/` (git-ignored) and type-checks against them. Its behavior comes from live runs. The PRD records behavior verified against `codex-cli 0.179.0` and marks a few points 需实测确认 ("to be verified live"), such as per-thread injection through `shell_environment_policy.set` (§5.6) and whether `item/tool/requestUserInput` arrives when `experimentalApi` is false (§5.2.3). Treat those as open: settle them with a live run, or leave them visibly unsettled, rather than coding a guess.
+The protocol's shapes come from the TypeScript types the Codex CLI generates: `npm run build` writes them to `plugins/oz/.generated/app-server-types/` (git-ignored) and type-checks against them. Its behavior comes from live runs. The PRD records behavior verified against `codex-cli 0.179.0` and marks a few points 需实测确认 ("to be verified live"), such as per-thread injection through `shell_environment_policy.set` (§5.6) and whether `item/tool/requestUserInput` arrives when `experimentalApi` is false (§5.2.3). Treat those as open: settle them with a live run, or leave them visibly unsettled, rather than coding a guess.
 
 Ask the user before running the real Codex CLI or app-server against a model. A live run spends their Codex quota, and a Codex agent with write access changes files in the directory it runs in. Generating types makes no model call, and the tests use the fake app-server in `tests/fake-codex-fixture.mjs`.
 
@@ -34,19 +34,13 @@ Ask the user before running the real Codex CLI or app-server against a model. A 
 
 `npm test` runs the suite and `npm run build` type-checks; CI runs both on Node 22 (`.github/workflows/pull-request-ci.yml`). The build needs the `codex` CLI on `PATH`.
 
-Tests inherit the environment of the session that runs them. In a Claude Code session with the upstream Codex plugin installed, `CODEX_COMPANION_SESSION_ID`, `CODEX_COMPANION_TRANSCRIPT_PATH` and `CLAUDE_PLUGIN_DATA` leak in and several state and status tests fail. Until the test helpers clear these themselves (§3.1 asks for that, along with `OZ_*` and `CLAUDE_*`), run:
-
-```sh
-env -u CODEX_COMPANION_SESSION_ID -u CODEX_COMPANION_TRANSCRIPT_PATH -u CLAUDE_PLUGIN_DATA npm test
-```
-
 The version number appears in four manifests: `package.json`, `package-lock.json`, the plugin's `.claude-plugin/plugin.json` and the root `.claude-plugin/marketplace.json`. Change it with `npm run bump-version -- <version>` so they stay in step; `npm run check-version` verifies them.
 
 ## Runtime constraints
 
 Claude Code installs a plugin by copying its directory; no `npm install` runs. Runtime code therefore uses only Node built-ins (`package.json` sets Node 18.18 or later), and everything it loads at runtime has to live inside the plugin directory, which matters when the core CLI is split out.
 
-The same code runs on Linux, macOS, WSL and native Windows. `plugins/codex/scripts/lib/process.mjs` and `broker-endpoint.mjs` already handle the platform differences (shell selection, named pipes on Windows), so spawn processes and build endpoints through them.
+The same code runs on Linux, macOS, WSL and native Windows. `plugins/oz/scripts/lib/process.mjs` and `broker-endpoint.mjs` already handle the platform differences (shell selection, named pipes on Windows), so spawn processes and build endpoints through them.
 
 ## Writing skills, commands and hook output
 

@@ -1,8 +1,15 @@
+// Modified for oz.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
+
+for (const key of Object.keys(process.env)) {
+  if (/^(?:OZ|CLAUDE|CODEX_COMPANION)_/i.test(key)) {
+    delete process.env[key];
+  }
+}
 
 export function makeTempDir(prefix = "codex-plugin-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

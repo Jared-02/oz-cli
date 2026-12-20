@@ -1,3 +1,4 @@
+// Modified for oz.
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -233,13 +234,6 @@ function structuredReviewPayload(prompt) {
 }
 
 function taskPayload(prompt, resume) {
-  if (prompt.includes("<task>") && prompt.includes("Only review the work from the previous Claude turn.")) {
-    if (BEHAVIOR === "adversarial-clean") {
-      return "ALLOW: No blocking issues found in the previous turn.";
-    }
-    return "BLOCK: Missing empty-state guard in src/app.js:4-6.";
-  }
-
   if (resume || prompt.includes("Continue from the current thread state") || prompt.includes("follow up")) {
     return "Resumed the prior run.\\nFollow-up prompt accepted.";
   }

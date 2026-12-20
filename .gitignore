@@ -1,3 +1,4 @@
+# Modified for oz.
 # Logs
 logs
 *.log
@@ -147,4 +148,4 @@ vite.config.ts.timestamp-*
 .vite/
 
 output/
-plugins/codex/.generated/
+plugins/oz/.generated/
