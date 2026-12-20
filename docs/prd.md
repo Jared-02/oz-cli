@@ -224,7 +224,7 @@ Oz 不提供逐项放行命令，也不替任何一方裁决。auto reviewer 拒
 对于 `model`、`effort`（以及 `mode`、`network`），遵循严格的三层覆盖链：
 
 1. **单次调用显式参数（最高优先级）**：用户在命令或自然语言中指定的 `--model <id>`、`--effort <level>`、`--mode <mode>`、`--network <on|off>`。
-2. **可选的轻量插件/CLI 默认配置（中间层，默认不存在）**：支持用户按需在 `~/.config/oz/config.json` 或 `<repo>/.oz.json` 中为特定 `target` 覆写默认值（例如仅在委派时想固定某个模型，而不影响日常直接敲 `codex`）。未配置时直接跳过本层。
+2. **可选的轻量插件/CLI 默认配置（中间层，默认不存在）**：支持用户按需在 `~/.config/oz/config.json` 或 `<repo>/.oz.json` 中为特定 `target` 覆写默认值（例如仅在委派时想固定某个模型，而不影响日常直接敲 `codex`）。未配置时直接跳过本层。`<repo>/.oz.json` 优先于用户级配置，但其中的 `mode: "full"` 不生效（只接受显式参数或用户级配置）：克隆来的仓库不应能在用户不知情时把委派切换到无沙箱模式，与 Codex 只对受信任项目加载项目级配置同理。
 3. **目标 CLI 原生配置继承（默认兜底）**：
    - 当 `model` 未在 1、2 层指定时，向 Codex App Server 传递 `model: null` → **原生自动继承** `~/.codex/config.toml` 与受信任项目下的 `<repo>/.codex/config.toml` 中的 `model`。
    - 当 `effort` 未在 1、2 层指定时，向 Codex App Server 传递 `effort: null` → **原生自动继承** `.codex/config.toml` 中的 `model_reasoning_effort`。
