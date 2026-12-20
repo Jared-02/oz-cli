@@ -249,6 +249,11 @@ Oz 不提供逐项放行命令，也不替任何一方裁决。auto reviewer 拒
    - 保留 Core CLI 自身的 `--background` 脱离模式，供不支持原生后台回调的宿主或用户手动脚本调用，返回 `jobId` 后可通过 `status` / `result` / `cancel` 管理。
    - 先写入包含完整 `request` 的任务记录，再启动 worker（现有实现先启动 worker 后写入请求，worker 抢先读取时会直接退出，任务永久停在 `queued`）。
 3. **孤儿任务检测**：`status` / `sessions` / `result` 读取任务时检查 `pid` 是否存活；记录为 `queued` / `running` 但进程已不存在的任务标记为 `failed`，`failureKind: "orphaned"`（覆盖 worker 启动失败、前台超时被杀、宿主崩溃等场景）。
+4. **取消（单写者）**：任务文件只由任务所属进程写入，`oz cancel` 不与之并发写，否则所属进程随后的写入会把 `cancelled` 覆盖为 `completed`。
+   - `oz cancel` 通知所属进程中止：POSIX 发送 `SIGTERM`，所属进程经 Adapter 中断远端轮次（Codex 在自身连接上发 `turn/interrupt`），写入 `cancelled` 终态后退出；Windows 无法优雅通知，直接结束进程树。
+   - `oz cancel` 等待所属进程退出，超时则强制结束。仅当所属进程退出时仍未写入终态，才由 `oz cancel` 写入 `cancelled`，并调用 Adapter 的 `cancel(job)` 做进程外兜底。
+   - 信号必须能送达非进程组长：宿主原生后台运行的 `oz` 进程不一定是进程组长，而现有 `terminateProcessTree` 在 `kill(-pid)` 返回 `ESRCH` 后直接放弃，不再尝试 `kill(pid)`（已实测）。现有直连模式的 `interruptAppServerTurn` 另起一个 App Server 去中断别的进程中的轮次，也无法生效。
+   - `SessionEnd` 取消本会话运行中任务时走同一路径（受 Hook 超时约束）。
 
 #### 5.5.2 Broker 生命周期改进
 
@@ -293,13 +298,15 @@ Oz 不提供逐项放行命令，也不替任何一方裁决。auto reviewer 拒
 - 注入方式需覆盖环境变量会丢失的场景：
   - 共享 Broker 的 App Server 进程环境在首次启动时即固定，且用户配置 `shell_environment_policy.inherit = "core"` 时会过滤 `OZ_*`；Codex 侧改为在 `thread/start` / `thread/resume` 时通过 `config["shell_environment_policy.set"]` 按线程注入（实现前需实测确认）。
   - `agy` 默认接入共享的 `agy server`，未来 Adapter 需使用 `--no-server`。
+- **宿主身份不下传**：启动外部 Agent（含 Broker 及其 App Server）时，从其环境中移除 `OZ_HOST`、`OZ_HOST_SESSION_ID`、`OZ_TRANSCRIPT_PATH`，只注入 `OZ_DEPTH`。否则外部 Agent 内再调用 `oz` 时会沿用上层宿主的会话 ID，任务记到上层会话名下，出现在其 `sessions` / `status` 中并可能被 `--resume-last` 选中；Broker 的 App Server 环境在首次启动时固定，会把首个调用者的会话 ID 带给之后所有会话的外部 Agent。
 
 ### 5.7 状态存储可靠性
 
 现有 `state.json` 采用“读-改-写”且无锁、非原子写入：并行任务会互相覆盖丢失记录，读到半写文件时解析失败返回空状态，下一次写入即覆盖整个索引；`SessionEnd` 还会删除本会话全部任务记录。改造要求：
 
 - **单任务文件为唯一事实来源**：每个任务一个 JSON 文件，写入采用“临时文件 + rename”原子替换；任务列表由扫描目录得到，不再维护易损的集中索引。任务文件包含后台执行所需的完整 `request` 与最终 `output`（答复原文与渲染结果），`result` 与后台 worker 仅依赖任务文件即可还原。
-- **全局存储、按宿主会话过滤**：状态目录遵循 `XDG_DATA_HOME`（默认 `~/.local/share/oz/`），Windows 使用 `%LOCALAPPDATA%\oz`，支持 `OZ_HOME` 覆盖；以 `hostSessionId` 为主维度过滤，`workspaceRoot` 仅作为属性，`--cwd` 指向其他目录（如 worktree）的任务同样可见。
+- **全局存储、按宿主会话过滤**：状态目录遵循 `XDG_DATA_HOME`（默认 `~/.local/share/oz/`），Windows 使用 `%LOCALAPPDATA%\oz`，支持 `OZ_HOME` 覆盖；以 `hostSessionId` 为主维度过滤，`workspaceRoot` 仅作为属性，`--cwd` 指向其他目录（如 worktree）的任务同样可见。`hostSessionId` 为 `null`（普通终端，或外部 Agent 内的嵌套调用）时，只看同一 `workspaceRoot` 下 `hostSessionId` 同为 `null` 的任务；`--all` 显示全部。
+- **不迁移旧状态**：旧版 `state.json` 与任务文件不导入新存储。
 - **记录长期保留**：会话结束不删除任务记录与会话映射。按数量裁剪只作用于终态任务（`completed` / `failed` / `cancelled`），全局保留最近 200 条（可配置）；`queued` / `running` 任务及其日志始终保留、可寻址（现有 `pruneJobs` 不区分状态，会删除运行中的任务及其日志）。更细的日志清理见 Backlog。
 
 ---
@@ -457,7 +464,67 @@ interface TargetAdapter {
   // 可选：将宿主会话整体转交给目标（当前仅 Codex 实现，对应 transfer）
   importHostSession?(request: { cwd: string; sourcePath: string }): Promise<{ remoteSessionId: string; resumeCommand: string }>;
 }
+
+interface AdapterTaskRequest {
+  jobId: string;
+  cwd: string;
+  workspaceRoot: string;
+  prompt: string;
+  mode: "auto" | "readonly" | "native" | "full";
+  network: "on" | "off" | "native";     // Core 已解析：显式值；否则 native 模式为 "native"，其余为 "on"
+  addDirs: string[];                     // 绝对路径
+  model: string | null;                  // null 表示继承原生配置
+  effort: string | null;                 // null 表示继承原生配置
+  resumeRemoteSessionId: string | null;  // null 表示新建会话
+  outputSchema: object | null;           // 对抗式审查使用；不支持的 Adapter 忽略并在 notes 中注明
+  depth: number;                         // 注入外部 Agent 的 OZ_DEPTH（已加 1）
+  env: Record<string, string>;           // 已移除宿主身份变量（见 5.6）
+  signal: AbortSignal;                   // 取消（见 5.5.1）：Adapter 中断远端轮次后以 cancelled 返回
+}
+
+// 仅用于目标 CLI 的原生审查
+interface AdapterReviewRequest {
+  jobId: string;
+  cwd: string;
+  workspaceRoot: string;
+  target: { scope: "working-tree" } | { scope: "branch"; baseRef: string };
+  focusText: string | null;              // Codex 映射为 { type: "custom", instructions }：审查范围说明加 focus 原文
+  mode: "readonly" | "native";
+  network: "on" | "off" | "native";
+  model: string | null;
+  effort: string | null;
+  depth: number;
+  env: Record<string, string>;
+  signal: AbortSignal;
+}
+
+interface AdapterCallbacks {
+  onProgress(event: { message: string; phase?: string | null }): void; // 写日志并更新 phase
+  onLog(title: string, body: string): void;                            // 只写日志的完整内容块
+  onRemoteSession(ids: { remoteSessionId: string; remoteTurnId: string | null }): void; // 一旦得知即回报，供会话锁、取消与续接使用
+  onDenial(denial: ApprovalDenial): void;
+  onQuestion(question: PendingQuestion): void;
+}
+
+interface AdapterTaskResult {
+  status: "completed" | "failed" | "cancelled";
+  remoteSessionId: string | null;
+  remoteTurnId: string | null;
+  ephemeral: boolean;
+  finalMessage: string;                  // 外部 Agent 最终答复原文
+  touchedFiles: string[];
+  failureKind: FailureKind | null;
+  errorMessage: string | null;           // 原始错误信息
+  notes: string[];                       // 参数未生效等事实，如“--network 对原生审查未生效”
+}
+
+type AdapterReviewResult = AdapterTaskResult;
 ```
+
+- 审批拒绝与外部 Agent 提问经回调实时上报，Core 立即写入任务文件，进程中途退出也不丢失；结果中不再重复。
+- 预期内的失败（模型侧错误、App Server 退出、取消）以结果返回并给出 `failureKind`；Adapter 抛出的异常由 Core 记为 `failureKind: "other"` 并保留原始信息。
+- 对抗式审查不经 `runReview`：Core 用 Git 上下文组装提示词与输出 schema，经 `runTask` 执行。因此任何 Adapter 都能做对抗式审查，其会话也可续接（基于审查意见继续修改）。`runReview` 只承载目标 CLI 的原生审查。
+- 运行前只调用 `checkAvailability`；`checkAuth` 仅用于 `setup`。未登录由目标 CLI 的原生错误映射为 `unauthorized`，不做登录预检，以便目标 CLI 自行刷新过期凭据。
 
 ---
 
@@ -533,7 +600,8 @@ interface TargetAdapter {
    - 同一仓库同时打开 2 个 Claude 会话时，`sessions` / `status` 按 `hostSessionId` 自动隔离，互不干扰；
    - 续接 `readonly` 任务且未传权限参数时，App Server 收到的仍是 `readonly` 对应参数；
    - 在主仓库通过 `--cwd <worktree>` 委派的任务，从主仓库 `--resume <job-id>` 时仍在该 worktree 中执行；
-   - 两个进程同时续接同一外部会话时，只有一个成功，另一个得到“会话被占用”的错误。
+   - 两个进程同时续接同一外部会话时，只有一个成功，另一个得到“会话被占用”的错误；
+   - 外部 Agent 内嵌套调用 `oz` 产生的任务不出现在上层宿主会话的 `sessions` / `status` 中，`--resume-last` 也不会选中它。
 6. **架构解耦与热插拔就绪**：
    - Core CLI 可脱离 Claude Code 直接在普通终端通过环境变量/参数完整运行；
    - 仅依赖 `TargetAdapter` 契约即可注册新后端，不需修改状态存储、任务管理或渲染逻辑；
@@ -543,7 +611,8 @@ interface TargetAdapter {
    - Claude 会话结束后任务记录与会话映射仍在，恢复该会话后可 `--resume <job-id>`；同仓库另一窗口正在运行的任务不受影响；
    - 进程被强制终止的任务，下次 `status` 时显示为 `failed`（`orphaned`）；后台 worker 启动失败的任务不会永久停在 `queued`；
    - 客户端断开后，Broker 中断其所属 turn；App Server 异常退出时，任务以 `failed`（`runtime_exited`）结束，不会无限等待；
-   - 终态任务超过保留上限时，运行中的任务及其日志不会被裁剪。
+   - 终态任务超过保留上限时，运行中的任务及其日志不会被裁剪；
+   - 由宿主原生后台运行（`oz` 进程不是进程组长）的任务可被 `oz cancel` 中止，终态为 `cancelled`，不会被之后的完成写入覆盖。
 8. **失败可归因**：fake fixture 下发 `usageLimitExceeded`、`rateLimitExceeded`、`modelNotFound`、`unauthorized` 及对象形态的连接错误时，`failureKind` 正确映射；`willRetry: true` 后重试成功的任务不带 `failureKind`。
 
 ---
