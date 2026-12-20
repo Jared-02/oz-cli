@@ -23,6 +23,7 @@ async function serve(cwd, endpoint, pidFile) {
   const turns = new Map();
   const pending = new Map();
   let nextId = 0;
+  let reserved;
   let request;
   let timer;
   let stopping = false;
@@ -66,6 +67,7 @@ async function serve(cwd, endpoint, pidFile) {
 
   function disconnect(socket) {
     if (!sockets.delete(socket) || stopping) return;
+    if (reserved === socket) reserved = null;
     for (const [id, owner] of threads) {
       if (owner.socket === socket) threads.delete(id);
     }
@@ -146,16 +148,20 @@ async function serve(cwd, endpoint, pidFile) {
       return;
     }
     if (method === "initialize") return send(socket, { id, result: { userAgent: "oz-broker" } });
+    const interrupting = method === "turn/interrupt";
+    // Once a thread is loaded, replaying the job on a direct server
+    // would create a second writer. Reserve the whole connection.
+    const busy = (reserved && reserved !== socket) || request || turns.size;
+    if (!interrupting && busy) {
+      send(socket, { id, error: { code: BROKER_BUSY_RPC_CODE, message: "Shared Codex broker is busy." } });
+      return;
+    }
+    reserved ??= socket;
     if (method === "broker/shutdown") {
       send(socket, { id, result: {} });
       return shutdown();
     }
-    const interrupting = method === "turn/interrupt";
     if (!interrupting) {
-      if (request || turns.size) {
-        send(socket, { id, error: { code: BROKER_BUSY_RPC_CODE, message: "Shared Codex broker is busy." } });
-        return;
-      }
       request = { early: method.endsWith("/start") || method === "thread/resume" ? [] : null };
     }
     try {

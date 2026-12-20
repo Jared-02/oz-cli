@@ -1,8 +1,9 @@
 ---
-description: Cancel an active background Codex job in this repository
-argument-hint: '[job-id]'
+description: Stop a running job
+argument-hint: "[job-id] [--json]"
 disable-model-invocation: true
-allowed-tools: Bash(node:*)
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" *)
 ---
 
-!`node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" cancel "$ARGUMENTS"`
+Use the Bash tool to run `node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" cancel` with the arguments below as separate shell words, quoting each value literally.
+$ARGUMENTS

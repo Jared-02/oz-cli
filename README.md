@@ -1,320 +1,75 @@
-# Codex plugin for Claude Code
+<!-- Modified for oz. -->
+# oz
 
-Use Codex from inside Claude Code for code reviews or to delegate tasks to Codex.
+oz connects Claude Code to the local Codex CLI. It hands off tasks and reviews, tracks each job, and brings back the answer, changed files, approval denials and questions. Each delegation uses your Codex quota, so it starts only when you ask. You can resume a specific Codex session by job ID.
 
-This plugin is for Claude Code users who want an easy way to start using Codex from the workflow
-they already have.
+## Install in Claude Code
 
-<video src="./docs/plugin-demo.webm" controls muted playsinline autoplay></video>
-
-## What You Get
-
-- `/codex:review` for a normal read-only Codex review
-- `/codex:adversarial-review` for a steerable challenge review
-- `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
-
-## Requirements
-
-- **ChatGPT subscription (incl. Free) or OpenAI API key.**
-  - Usage will contribute to your Codex usage limits. [Learn more](https://developers.openai.com/codex/pricing).
-- **Node.js 18.18 or later**
-
-## Install
-
-Add the marketplace in Claude Code:
-
-```bash
-/plugin marketplace add openai/codex-plugin-cc
-```
-
-Install the plugin:
-
-```bash
-/plugin install codex@openai-codex
-```
-
-Reload plugins:
-
-```bash
-/reload-plugins
-```
-
-Then run:
-
-```bash
-/codex:setup
-```
-
-`/codex:setup` will tell you whether Codex is ready. If Codex is missing and npm is available, it can offer to install Codex for you.
-
-If you prefer to install Codex yourself, use:
-
-```bash
-npm install -g @openai/codex
-```
-
-If Codex is installed but not logged in yet, run:
-
-```bash
-!codex login
-```
-
-After install, you should see:
-
-- the slash commands listed below
-- the `codex:codex-rescue` subagent in `/agents`
-
-One simple first run is:
-
-```bash
-/codex:review --background
-/codex:status
-/codex:result
-```
-
-## Usage
-
-### `/codex:review`
-
-Runs a normal Codex review on your current work. It gives you the same quality of code review as running `/review` inside Codex directly.
-
-> [!NOTE]
-> Code review especially for multi-file changes might take a while. It's generally recommended to run it in the background.
-
-Use it when you want:
-
-- a review of your current uncommitted changes
-- a review of your branch compared to a base branch like `main`
-
-Use `--base <ref>` for branch review. It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want to challenge a specific decision or risk area.
-
-Examples:
-
-```bash
-/codex:review
-/codex:review --base main
-/codex:review --background
-```
-
-This command is read-only and will not perform any changes. When run in the background you can use [`/codex:status`](#codexstatus) to check on the progress and [`/codex:cancel`](#codexcancel) to cancel the ongoing task.
-
-### `/codex:adversarial-review`
-
-Runs a **steerable** review that questions the chosen implementation and design.
-
-It can be used to pressure-test assumptions, tradeoffs, failure modes, and whether a different approach would have been safer or simpler.
-
-It uses the same review target selection as `/codex:review`, including `--base <ref>` for branch review.
-It also supports `--wait` and `--background`. Unlike `/codex:review`, it can take extra focus text after the flags.
-
-Use it when you want:
-
-- a review before shipping that challenges the direction, not just the code details
-- review focused on design choices, tradeoffs, hidden assumptions, and alternative approaches
-- pressure-testing around specific risk areas like auth, data loss, rollback, race conditions, or reliability
-
-Examples:
-
-```bash
-/codex:adversarial-review
-/codex:adversarial-review --base main challenge whether this was the right caching and retry design
-/codex:adversarial-review --background look for race conditions and question the chosen approach
-```
-
-This command is read-only. It does not fix code.
-
-### `/codex:rescue`
-
-Hands a task to Codex through the `codex:codex-rescue` subagent.
-
-Use it when you want Codex to:
-
-- investigate a bug
-- try a fix
-- continue a previous Codex task
-- take a faster or cheaper pass with a smaller model
-
-> [!NOTE]
-> Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
-
-It supports `--background`, `--wait`, `--resume`, and `--fresh`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
-
-Examples:
-
-```bash
-/codex:rescue investigate why the tests started failing
-/codex:rescue fix the failing test with the smallest safe patch
-/codex:rescue --resume apply the top fix from the last run
-/codex:rescue --model gpt-5.4-mini --effort medium investigate the flaky integration test
-/codex:rescue --model spark fix the issue quickly
-/codex:rescue --background investigate the regression
-```
-
-You can also just ask for a task to be delegated to Codex:
+You need Node.js 18.18 or later and a signed-in Codex CLI. Install Codex with `npm install -g @openai/codex` and sign in with `codex login`. In Claude Code, run these commands in order.
 
 ```text
-Ask Codex to redesign the database connection to be more resilient.
+/plugin marketplace add Jared-02/oz-cli
+/plugin install oz@oz
+/reload-plugins
+/oz:setup
 ```
 
-**Notes:**
+## Commands
 
-- if you do not pass `--model` or `--effort`, Codex chooses its own defaults.
-- if you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`
-- follow-up rescue requests can continue the latest Codex task in the repo
+| Example | What it does |
+| --- | --- |
+| `/oz:codex Fix the login redirect loop` | Starts a Codex task in the current workspace. |
+| `/oz:review --base main Check for lost writes` | Reviews the branch against `main` with a specific focus. |
+| `/oz:sessions --limit 5` | Lists recent jobs and their IDs. |
+| `/oz:status job-3a82f6c1 --wait` | Waits for one job. Omit the ID and `--wait` to list active and recent jobs. |
+| `/oz:result job-3a82f6c1 --verbose` | Shows the result, readable log and path to the raw events. |
+| `/oz:cancel job-3a82f6c1` | Stops the selected job. |
+| `/oz:setup` | Checks CLI availability, login and inherited settings. |
+| `/oz:transfer` | Imports the current Claude Code transcript into Codex and gives its native resume command. Use `--source <path>` for another transcript under `~/.claude/projects`. |
 
-### `/codex:transfer`
+Plain language works too. “Have Codex fix the login bug using gpt-5.4 with high effort” selects `--model gpt-5.4 --effort high`. A task gets the prompt and repository. Only an explicit transfer imports the conversation.
 
-Creates a persistent Codex thread from the current Claude Code session and prints a `codex resume <session-id>` command.
+## Running and resuming
 
-Use it when you started a debugging or implementation conversation in Claude Code and want to continue that same context directly in Codex.
+- The CLI starts a new session with `--fresh` or when no resume flag is given. `/oz:codex --resume job-3a82f6c1 Add a regression test` keeps that session's context, working directory and settings. `--resume` also accepts a session UUID. `--resume-last` selects the latest resumable session in scope.
+- Reviews default to `readonly` and use the working tree if it has changes, otherwise the branch diff. `--scope working-tree` or `--scope branch` selects one explicitly. Native reviews are temporary. `/oz:review --adversarial` runs a resumable critique.
+- `--cwd <path>` selects a directory or worktree. Tasks accept `--prompt-file <path>` for long prompts. `--background` returns a job ID immediately. All commands accept `--json`.
+- Listings cover the current Claude Code session. On `sessions` and `status`, `--all` removes that filter and `--limit` changes the default of 10 jobs. Ending a Claude Code session cancels its active jobs and keeps their records.
 
-Examples:
+## Permissions
 
-```bash
-/codex:transfer
-/codex:transfer --source ~/.claude/projects/-Users-me-repo/<session-id>.jsonl
+| `--mode` | Sandbox and approvals |
+| --- | --- |
+| `auto` (task default) | Workspace writes and network access. Codex's auto reviewer decides escalations. |
+| `readonly` (review default) | Writes require escalation. Network is on for tasks. |
+| `native` | Uses the sandbox and approval settings from Codex configuration. |
+| `full` | No sandbox or approval checks. |
+
+Reviews accept `readonly` and `native`. Native reviews inherit thread network access (usually off) and ignore `--network`. For tasks, `--network on|off` controls access in `auto` and `readonly`. Repeat `--add-dir <path>` to extend the configured writable roots in `auto`. In `native` mode both overrides apply only to workspace-write sandboxes.
+
+## Configuration and state
+
+For new tasks, explicit flags take precedence over `<workspaceRoot>/.oz.json`, then the user file at `$XDG_CONFIG_HOME/oz/config.json` (default `~/.config/oz/config.json`) or `%APPDATA%\oz\config.json` on Windows. Only an explicit flag or the user file can select `full`. oz ignores `"mode": "full"` in a repository file so a cloned project cannot disable the sandbox.
+
+```json
+{
+  "maxDepth": 2,
+  "retention": 200,
+  "targets": { "codex": { "mode": "auto", "network": "on" } }
+}
 ```
 
-The plugin's existing `SessionStart` hook supplies the current transcript path automatically; `--source` is available as a manual override. The transfer uses Codex's external-agent session importer, so it follows the same conversion rules as importing Claude history in the Codex App and creates visible turns that can be continued in the App or TUI. The source must be under `~/.claude/projects`, and older Codex versions that do not expose session import must be upgraded before using this command.
+`targets.codex` also accepts `model` and `effort`. Codex validates these values and uses its own configuration when they are unset. `OZ_MAX_DEPTH` overrides `maxDepth` and limits nested delegation to two levels by default.
 
-### `/codex:status`
+Job records and logs live in `$XDG_DATA_HOME/oz` (default `~/.local/share/oz`) or `%LOCALAPPDATA%\oz` on Windows. `OZ_HOME` overrides this path. oz keeps the latest 200 finished jobs by default and retains all active jobs.
 
-Shows running and recent Codex jobs for the current repository.
+## Outside Claude Code
 
-Examples:
+Run the wrapper from a checkout or add `plugins/oz/bin` to `PATH`. On Windows use `oz.cmd`. Terminal listings default to jobs in the same workspace without a host session.
 
-```bash
-/codex:status
-/codex:status task-abc123
+```sh
+plugins/oz/bin/oz run --target codex --mode readonly "Trace the login redirect"
+plugins/oz/bin/oz sessions
 ```
 
-Use it to:
-
-- check progress on background work
-- see the latest completed job
-- confirm whether a task is still running
-
-### `/codex:result`
-
-Shows the final stored Codex output for a finished job.
-When available, it also includes the Codex session ID so you can reopen that run directly in Codex with `codex resume <session-id>`.
-
-Examples:
-
-```bash
-/codex:result
-/codex:result task-abc123
-```
-
-### `/codex:cancel`
-
-Cancels an active background Codex job.
-
-Examples:
-
-```bash
-/codex:cancel
-/codex:cancel task-abc123
-```
-
-### `/codex:setup`
-
-Checks whether Codex is installed and authenticated.
-If Codex is missing and npm is available, it can offer to install Codex for you.
-
-You can also use `/codex:setup` to manage the optional review gate.
-
-#### Enabling review gate
-
-```bash
-/codex:setup --enable-review-gate
-/codex:setup --disable-review-gate
-```
-
-When the review gate is enabled, the plugin uses a `Stop` hook to run a targeted Codex review based on Claude's response. If that review finds issues, the stop is blocked so Claude can address them first.
-
-> [!WARNING]
-> The review gate can create a long-running Claude/Codex loop and may drain usage limits quickly. Only enable it when you plan to actively monitor the session.
-
-## Typical Flows
-
-### Review Before Shipping
-
-```bash
-/codex:review
-```
-
-### Hand A Problem To Codex
-
-```bash
-/codex:rescue investigate why the build is failing in CI
-```
-
-### Start Something Long-Running
-
-```bash
-/codex:adversarial-review --background
-/codex:rescue --background investigate the flaky test
-```
-
-Then check in with:
-
-```bash
-/codex:status
-/codex:result
-```
-
-## Codex Integration
-
-The Codex plugin wraps the [Codex app server](https://developers.openai.com/codex/app-server). It uses the global `codex` binary installed in your environment and [applies the same configuration](https://developers.openai.com/codex/config-basic).
-
-### Common Configurations
-
-If you want to change the default reasoning effort or the default model that gets used by the plugin, you can define that inside your user-level or project-level `config.toml`. For example to always use `gpt-5.4-mini` on `high` for a specific project you can add the following to a `.codex/config.toml` file at the root of the directory you started Claude in:
-
-```toml
-model = "gpt-5.4-mini"
-model_reasoning_effort = "high"
-```
-
-Your configuration will be picked up based on:
-
-- user-level config in `~/.codex/config.toml`
-- project-level overrides in `.codex/config.toml`
-- project-level overrides only load when the [project is trusted](https://developers.openai.com/codex/config-advanced#project-config-files-codexconfigtoml)
-
-Check out the Codex docs for more [configuration options](https://developers.openai.com/codex/config-reference).
-
-### Moving The Work Over To Codex
-
-Delegated tasks and any [stop gate](#what-does-the-review-gate-do) run can also be directly resumed inside Codex by running `codex resume` either with the specific session ID you received from running `/codex:result` or `/codex:status` or by selecting it from the list.
-
-This way you can review the Codex work or continue the work there.
-
-## FAQ
-
-### Do I need a separate Codex account for this plugin?
-
-If you are already signed into Codex on this machine, that account should work immediately here too. This plugin uses your local Codex CLI authentication.
-
-If you only use Claude Code today and have not used Codex yet, you will also need to sign in to Codex with either a ChatGPT account or an API key. [Codex is available with your ChatGPT subscription](https://developers.openai.com/codex/pricing/), and [`codex login`](https://developers.openai.com/codex/cli/reference/#codex-login) supports both ChatGPT and API key sign-in. Run `/codex:setup` to check whether Codex is ready, and use `!codex login` if it is not.
-
-### Does the plugin use a separate Codex runtime?
-
-No. This plugin delegates through your local [Codex CLI](https://developers.openai.com/codex/cli/) and [Codex app server](https://developers.openai.com/codex/app-server/) on the same machine.
-
-That means:
-
-- it uses the same Codex install you would use directly
-- it uses the same local authentication state
-- it uses the same repository checkout and machine-local environment
-
-### Will it use the same Codex config I already have?
-
-Yes. If you already use Codex, the plugin picks up the same [configuration](#common-configurations).
-
-### Can I keep using my current API key or base URL setup?
-
-Yes. Because the plugin uses your local Codex CLI, your existing sign-in method and config still apply.
-
-If you need to point the built-in OpenAI provider at a different endpoint, set `openai_base_url` in your [Codex config](https://developers.openai.com/codex/config-advanced/#config-and-state-locations).
+Derived from [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc) under Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

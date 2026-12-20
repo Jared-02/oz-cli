@@ -11,6 +11,11 @@ for (const key of Object.keys(process.env)) {
   }
 }
 
+// Keep test files and the temporary directories of child processes together.
+const suiteDir = fs.mkdtempSync(path.join(os.tmpdir(), "oz-"));
+process.env.TMPDIR = process.env.TEMP = process.env.TMP = suiteDir;
+process.once("exit", () => fs.rmSync(suiteDir, { recursive: true, force: true }));
+
 export function makeTempDir(prefix = "codex-plugin-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }

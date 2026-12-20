@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { isAlive } from "../plugins/oz/scripts/lib/process.mjs";
-import { CodexAppServerClient } from "../plugins/oz/scripts/adapters/codex/app-server.mjs";
+import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "../plugins/oz/scripts/adapters/codex/app-server.mjs";
 import { ensureBrokerSession, loadBrokerSession, sendBrokerShutdown } from "../plugins/oz/scripts/adapters/codex/broker-lifecycle.mjs";
 import { listJobs, readJob } from "../plugins/oz/scripts/core/store.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,6 +32,7 @@ async function waitFor(predicate, { timeoutMs = 5000, intervalMs = 50 } = {}) {
 }
 
 const serverPidFiles = [];
+const brokerClients = [];
 
 test.beforeEach(() => {
   process.env.OZ_HOME = makeTempDir("oz-");
@@ -39,12 +40,14 @@ test.beforeEach(() => {
 });
 
 test.afterEach(async () => {
+  for (const client of brokerClients.splice(0)) await client.close();
   const dir = path.join(process.env.OZ_HOME, "brokers");
   if (fs.existsSync(dir)) {
     for (const name of fs.readdirSync(dir).filter(name => name.endsWith(".json"))) {
       const session = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
       await sendBrokerShutdown(session.endpoint);
       await waitFor(() => !isAlive(session.pid));
+      assert.equal(fs.existsSync(session.sessionDir), false);
     }
   }
   for (const file of serverPidFiles.splice(0)) {
@@ -120,6 +123,14 @@ test("setup checks the selected CLI without npm", () => {
   fs.symlinkSync(process.execPath, path.join(bin, "node"));
   env.PATH = bin;
   assert.equal(json("setup", "--target", "codex")[0].auth.authenticated, true);
+});
+
+test("setup reports the install command when the CLI is missing", () => {
+  const { cli, env } = fixture();
+  env.PATH = makeTempDir();
+  const result = cli("setup");
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /npm install -g @openai\/codex/);
 });
 
 test("setup reports how to authenticate when the provider requires login", () => {
@@ -528,6 +539,36 @@ test("SessionEnd cancels only its jobs and preserves records, resume and the bro
   await waitFor(() => readJob(again.jobId).remoteTurnId);
   assert.equal(readJob(first.jobId).remoteSessionId, readJob(again.jobId).remoteSessionId);
   assert.equal(json("cancel").status, "cancelled");
+});
+
+test("SessionEnd stops unresponsive workers in parallel within the shared hook budget", async t => {
+  const { cwd, env, json } = fixture();
+  const preload = path.join(cwd, "hold.mjs");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    if (process.argv[2] === "worker") {
+      process.on("SIGTERM", () => {});
+      fs.writeFileSync(String(process.pid), "ready");
+      setInterval(() => {}, 1000);
+      await new Promise(() => {});
+    }
+  `);
+  env.NODE_OPTIONS = "--import=" + pathToFileURL(preload);
+  env.OZ_HOST_SESSION_ID = "owned";
+  const jobs = ["one", "two"].map(prompt => {
+    const job = readJob(json(...task, "--background", prompt).jobId);
+    t.after(() => { if (isAlive(job.pid)) process.kill(job.pid, "SIGKILL"); });
+    return job;
+  });
+  await waitFor(() => jobs.every(job => fs.existsSync(path.join(cwd, String(job.pid)))));
+  const result = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
+    cwd, env, input: JSON.stringify({ session_id: "owned" }), timeout: 1500
+  });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  for (const job of jobs) {
+    assert.equal(isAlive(job.pid), false);
+    assert.equal(readJob(job.id).status, "cancelled");
+  }
 });
 
 test("a paused worker owns a complete queued request before loading the CLI", async () => {
@@ -944,9 +985,9 @@ test("verbose output keeps large command payloads and raw request bodies on disk
   assert.equal(readJob(job.jobId).denials[0].raw.arguments.data, data);
 });
 
-async function brokerClient(t, { cwd, env }) {
+async function brokerClient({ cwd, env }) {
   const client = await CodexAppServerClient.connect(cwd, { env });
-  t.after(() => client.close());
+  brokerClients.push(client);
   assert.equal(client.transport, "broker");
   return client;
 }
@@ -972,34 +1013,72 @@ test("broker declines requests with an unowned thread, conversation or mismatche
   assert.deepEqual(replies[3].result, { decision: "decline" });
 });
 
-test("broker routes by owner across sockets and accepts replies only from the matching socket", async t => {
+test("broker reserves the socket between thread start or resume and turn start", async () => {
+  const f = fixture("interruptible-slow-task");
+  const first = await brokerClient(f);
+  const second = await brokerClient(f);
+  const busy = { rpcCode: BROKER_BUSY_RPC_CODE };
+  const { thread } = await first.request("thread/start", {});
+  const threadId = thread.id;
+  await assert.rejects(second.request("thread/resume", { threadId }), busy);
+  await assert.rejects(second.request("thread/start", {}), busy);
+  const { turn } = await startTurn(first, threadId);
+  await second.request("turn/interrupt", { threadId, turnId: turn.id });
+  await assert.rejects(second.request("config/read", {}), busy);
+  await first.close();
+
+  await second.request("thread/resume", { threadId });
+  const third = await brokerClient(f);
+  await assert.rejects(third.request("thread/start", {}), busy);
+  await assert.rejects(startTurn(third, threadId), busy);
+  const next = await startTurn(second, threadId);
+  await third.request("turn/interrupt", { threadId, turnId: next.turn.id });
+  assert.equal(f.state().threads.length, 1);
+  assert.deepEqual(f.state().interrupts.map(i => i.turnId), [turn.id, next.turn.id]);
+});
+
+test("setup falls back to direct while the broker is busy", async () => {
+  const { json, state } = fixture("interruptible-slow-task");
+  const { jobId } = json(...task, "--background", "hold");
+  await waitFor(() => readJob(jobId).remoteTurnId);
+  try {
+    const [report] = json("setup");
+    assert.equal(report.auth.authenticated, true);
+    assert.equal(state().appServerStarts, 2);
+    assert.equal(readJob(jobId).status, "running");
+  } finally {
+    json("cancel", jobId);
+  }
+});
+
+test("broker routes by owner across sockets and accepts replies only from the matching socket", async () => {
   const requests = [
     { method: "mcpServer/elicitation/request", params: { threadId: "thr_1", turnId: null } },
     { method: "applyPatchApproval", params: { conversationId: "thr_1" } },
     { method: "item/fileChange/requestApproval", params: {} }
   ];
   const events = [
-    { method: "guardianWarning", params: { threadId: "thr_1", turnId: null, message: "first only" } },
-    { method: "guardianWarning", params: { message: "second only" } }
+    { method: "guardianWarning", params: { threadId: "thr_1", turnId: null, message: "thread one" } },
+    { method: "guardianWarning", params: { message: "thread two" } }
   ];
   const f = fixture({ events, requests });
-  const a = await brokerClient(t, f);
-  const b = await brokerClient(t, f);
+  const a = await brokerClient(f);
+  const b = await brokerClient(f);
   const warnings = [], forwarded = [];
-  for (const [client, name] of [[a, "first"], [b, "second"]]) {
+  for (const [client, name] of [[a, "owner"], [b, "observer"]]) {
     client.setNotificationHandler(message => {
       if (message.method === "guardianWarning") warnings.push([name, message.params.message]);
     });
     client.serverRequestHandler = message => forwarded.push({ client, message });
   }
   await a.request("thread/start", {});
-  const { thread } = await b.request("thread/start", {});
-  await startTurn(b, thread.id);
+  const { thread } = await a.request("thread/start", {});
+  await startTurn(a, thread.id);
   await waitFor(() => forwarded.length === 3);
-  assert.deepEqual(warnings.sort(), [["first", "first only"], ["second", "second only"]]);
-  assert.equal(forwarded.filter(entry => entry.client === a).length, 2);
+  assert.deepEqual(warnings, [["owner", "thread one"], ["owner", "thread two"]]);
+  assert.ok(forwarded.every(entry => entry.client === a));
   assert.equal(new Set(forwarded.map(entry => entry.message.id)).size, 3);
-  const firstId = forwarded.find(entry => entry.client === a).message.id;
+  const firstId = forwarded[0].message.id;
   b.sendMessage({ id: firstId, result: { wrongOwner: true } });
   // A second call on b is a barrier for the preceding reply.
   await assert.rejects(b.request("config/read", {}), /busy/);
@@ -1015,8 +1094,8 @@ test("broker routes by owner across sockets and accepts replies only from the ma
   }
 });
 
-test("broker owns a detached review thread through its returned reviewThreadId", async t => {
-  const client = await brokerClient(t, fixture());
+test("broker owns a detached review thread through its returned reviewThreadId", async () => {
+  const client = await brokerClient(fixture());
   const { thread } = await client.request("thread/start", {});
   const messages = [];
   client.setNotificationHandler(message => messages.push(message));
@@ -1030,7 +1109,7 @@ test("broker owns a detached review thread through its returned reviewThreadId",
     message.params.item?.type === "exitedReviewMode"));
 });
 
-test("broker disconnect interrupts parent and subagent turns, declines pending requests and drops late events", async t => {
+test("broker disconnect interrupts parent and subagent turns, declines pending requests and drops late events", async () => {
   const events = [
     { method: "thread/started", params: { thread: { id: "linked", parentThreadId: "thr_1" } } },
     { method: "thread/started", params: { thread: {
@@ -1048,7 +1127,7 @@ test("broker disconnect interrupts parent and subagent turns, declines pending r
     }))
   ];
   const f = fixture({ events, requests, lateEvents: true });
-  const first = await brokerClient(t, f);
+  const first = await brokerClient(f);
   const forwarded = [];
   first.serverRequestHandler = message => forwarded.push(message);
   const { thread } = await first.request("thread/start", {});
@@ -1060,7 +1139,7 @@ test("broker disconnect interrupts parent and subagent turns, declines pending r
   assert.deepEqual(interrupts.map(i => i.turnId).sort(), ["linked-turn", "receiver-turn", "spawned-turn", turn.id]);
   assert.deepEqual(replies[0].result, { permissions: {}, scope: "turn" });
   for (const reply of replies.slice(1)) assert.deepEqual(reply.result, { decision: "decline" });
-  const second = await brokerClient(t, f);
+  const second = await brokerClient(f);
   const messages = [];
   second.setNotificationHandler(message => messages.push(message));
   await second.request("thread/resume", { threadId: thread.id });
@@ -1071,6 +1150,16 @@ test("broker disconnect interrupts parent and subagent turns, declines pending r
   assert.equal(f.state().appServerStarts, 1);
 });
 
+test("a broker that exits before listening leaves no session directory", async () => {
+  const { cwd, env } = fixture();
+  const preload = path.join(cwd, "exit.mjs");
+  fs.writeFileSync(preload, "process.exit(12);");
+  env.NODE_OPTIONS = "--import=" + pathToFileURL(preload);
+  const before = fs.readdirSync(os.tmpdir());
+  assert.equal(await ensureBrokerSession(cwd, { env }), null);
+  assert.deepEqual(fs.readdirSync(os.tmpdir()), before);
+});
+
 test("simultaneous cold starts publish only one broker for a workspace", async () => {
   const { cwd, env, state } = fixture();
   const starts = await Promise.all([ensureBrokerSession(cwd, { env }), ensureBrokerSession(cwd, { env })]);
@@ -1079,9 +1168,9 @@ test("simultaneous cold starts publish only one broker for a workspace", async (
   assert.equal(state().appServerStarts, 1);
 });
 
-test("broker shutdown preserves a replacement state record", async t => {
+test("broker shutdown preserves a replacement state record", async () => {
   const f = fixture();
-  await brokerClient(t, f);
+  await brokerClient(f);
   const session = loadBrokerSession(f.cwd);
   const dir = path.join(process.env.OZ_HOME, "brokers");
   const file = path.join(dir, fs.readdirSync(dir)[0]);
@@ -1093,10 +1182,10 @@ test("broker shutdown preserves a replacement state record", async t => {
   fs.unlinkSync(file);
 });
 
-test("broker idle TTL waits for the last client then removes the endpoint, PID and record", async t => {
+test("broker idle TTL waits for the last client then removes the endpoint, PID and record", async () => {
   const f = fixture();
   f.env.OZ_BROKER_IDLE_MS = "250";
-  const client = await brokerClient(t, f);
+  const client = await brokerClient(f);
   const session = loadBrokerSession(f.cwd);
   await sleep(400);
   assert.equal(loadBrokerSession(f.cwd).pid, session.pid);
@@ -1105,12 +1194,13 @@ test("broker idle TTL waits for the last client then removes the endpoint, PID a
   await waitFor(() => !isAlive(session.pid));
   assert.equal(loadBrokerSession(f.cwd), null);
   assert.equal(fs.existsSync(session.pidFile), false);
+  assert.equal(fs.existsSync(session.sessionDir), false);
   if (process.platform !== "win32") assert.equal(fs.existsSync(session.endpoint.slice(5)), false);
 });
 
-test("broker upstream crash reports runtime_exited to clients and the next call starts fresh", async t => {
+test("broker upstream crash reports runtime_exited to clients and the next call starts fresh", async () => {
   const f = fixture({ exit: "process" });
-  const observer = await brokerClient(t, f);
+  const observer = await brokerClient(f);
   const session = loadBrokerSession(f.cwd);
   const result = f.cli(...task, "first", "--json");
   assert.equal(result.status, 1, result.stderr);
@@ -1122,6 +1212,7 @@ test("broker upstream crash reports runtime_exited to clients and the next call 
   assert.match(observer.exitError.message, /fixture stderr tail/);
   assert.equal(loadBrokerSession(f.cwd), null);
   assert.equal(fs.existsSync(session.pidFile), false);
+  assert.equal(fs.existsSync(session.sessionDir), false);
   installFakeCodex(f.env.PATH.split(path.delimiter)[0]);
   assert.equal(f.json(...task, "next").status, "completed");
   assert.notEqual(loadBrokerSession(f.cwd).pid, session.pid);

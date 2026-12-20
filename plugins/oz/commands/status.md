@@ -1,17 +1,9 @@
 ---
-description: Show active and recent Codex jobs for this repository
-argument-hint: '[job-id] [--wait] [--timeout-ms <ms>] [--all]'
+description: Check active and recent jobs or wait for a job
+argument-hint: "[job-id] [--all] [--wait] [--timeout-ms <ms>] [--json]"
 disable-model-invocation: true
-allowed-tools: Bash(node:*)
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" *)
 ---
 
-!`node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" status "$ARGUMENTS"`
-
-If the user did not pass a job ID:
-- Render the command output as a single Markdown table for the current and past runs in this session.
-- Keep it compact. Do not include progress blocks or extra prose outside the table.
-- Preserve the actionable fields from the command output, including job ID, kind, status, phase, elapsed or duration, summary, and follow-up commands.
-
-If the user did pass a job ID:
-- Present the full command output to the user.
-- Do not summarize or condense it.
+Use the Bash tool to run `node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" status` with the arguments below as separate shell words, quoting each value literally.
+$ARGUMENTS

@@ -1,15 +1,9 @@
 ---
-description: Show the stored final output for a finished Codex job in this repository
-argument-hint: '[job-id]'
+description: Read a delegated job's result and optional log
+argument-hint: "[job-id] [--verbose] [--json]"
 disable-model-invocation: true
-allowed-tools: Bash(node:*)
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" *)
 ---
 
-!`node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" result "$ARGUMENTS"`
-
-Present the full command output to the user. Do not summarize or condense it. Preserve all details including:
-- Job ID and status
-- The complete result payload, including verdict, summary, findings, details, artifacts, and next steps
-- File paths and line numbers exactly as reported
-- Any error messages or parse errors
-- Follow-up commands such as `/oz:status <id>` and `/oz:review`
+Use the Bash tool to run `node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" result` with the arguments below as separate shell words, quoting each value literally.
+$ARGUMENTS

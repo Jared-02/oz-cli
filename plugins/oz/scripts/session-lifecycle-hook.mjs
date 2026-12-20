@@ -21,6 +21,10 @@ if (event === "SessionStart" && process.env.CLAUDE_ENV_FILE) {
   lines.push('export PATH=' + quote(bashPath(process.env.CLAUDE_PLUGIN_ROOT) + "/bin") + ':"$PATH"');
   fs.appendFileSync(process.env.CLAUDE_ENV_FILE, lines.join("\n") + "\n");
 } else if (event === "SessionEnd" && sessionId) {
+  // All SessionEnd hooks share 1.5 s. Bound the whole cancellation path,
+  // including escalation and any adapter fallback. Orphan detection handles
+  // owners still shutting down at the deadline if they exit without a result.
+  setTimeout(() => process.exit(0), 1000).unref();
   const jobs = listJobs().filter(job => active(job) && job.hostSessionId === sessionId);
-  await Promise.all(jobs.map(job => cancel(job, registry.find(entry => entry.id === job.target), 1500)));
+  await Promise.all(jobs.map(job => cancel(job, registry.find(entry => entry.id === job.target), 500)));
 }

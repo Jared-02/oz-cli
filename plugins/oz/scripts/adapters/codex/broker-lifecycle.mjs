@@ -1,4 +1,5 @@
 // Modified for oz.
+import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -39,13 +40,14 @@ export function claimBroker(cwd, endpoint, pidFile) {
   return {
     publish() {
       fs.writeFileSync(pidFile, process.pid + "\n");
-      atomicWrite(file, { endpoint, pidFile, pid: process.pid, sessionDir, logFile: path.join(sessionDir, "broker.log") });
+      atomicWrite(file, { endpoint, pidFile, pid: process.pid, sessionDir });
     },
     close() {
       const current = readSession(file);
       if (current?.pid === process.pid && current.endpoint === endpoint) fs.unlinkSync(file);
-      fs.rmSync(pidFile, { force: true });
       release();
+      fs.rmSync(pidFile, { force: true });
+      fs.rmdirSync(sessionDir);
     }
   };
 }
@@ -75,7 +77,7 @@ function ready(endpoint) {
 export async function sendBrokerShutdown(endpoint) {
   await new Promise((resolve, reject) => {
     const socket = connect(endpoint);
-    socket.on("connect", () => socket.write('{"id":1,"method":"broker/shutdown","params":{}}\n'));
+    socket.on("connect", () => socket.end('{"id":1,"method":"broker/shutdown","params":{}}\n'));
     socket.resume();
     socket.on("error", error => {
       if (!unavailable(error)) reject(error);
@@ -93,22 +95,28 @@ export async function ensureBrokerSession(cwd, { env = process.env } = {}) {
   const endpoint = createBrokerEndpoint(dir);
   const script = fileURLToPath(new URL("./app-server-broker.mjs", import.meta.url));
   const pidFile = path.join(dir, "broker.pid");
-  const log = fs.openSync(path.join(dir, "broker.log"), "a");
   let child;
+  let listening = false;
   try {
     child = spawnCommand(process.execPath, [script, "serve", "--cwd", cwd, "--endpoint", endpoint, "--pid-file", pidFile], {
-      cwd, env: { ...env, OZ_HOME: home() }, detached: true, stdio: ["ignore", log, log]
+      cwd, env: { ...env, OZ_HOME: home() }, detached: true, stdio: "ignore"
     });
+    await once(child, "spawn");
+    child.unref();
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null || child.signalCode !== null) return null;
+      if (await ready(endpoint)) {
+        listening = true;
+        return loadBrokerSession(cwd);
+      }
+      await sleep(50);
+    }
+    return null;
   } finally {
-    fs.closeSync(log);
+    if (!listening) {
+      if (child?.pid && child.exitCode === null && child.signalCode === null) terminateProcessTree(child.pid);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
-  child.unref();
-  const deadline = Date.now() + 2000;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null || child.signalCode !== null) return null;
-    if (await ready(endpoint)) return loadBrokerSession(cwd);
-    await sleep(50);
-  }
-  terminateProcessTree(child.pid);
-  return null;
 }

@@ -556,14 +556,15 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
 }
 
 /**
- * @param {{cwd: string; env: NodeJS.ProcessEnv}} request
- * @param {import("../../core/contract").AdapterCallbacks} callbacks
- * @param {(client: AppServerClient) => Promise<import("../../core/contract").AdapterTaskResult>} fn
+ * @template T
+ * @param {string} cwd
+ * @param {import("./app-server-protocol").CodexAppServerClientOptions} options
+ * @param {(client: AppServerClient) => Promise<T>} fn
  */
-async function withAppServer({ cwd, env }, callbacks, fn) {
+async function withAppServer(cwd, options, fn) {
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { env, callbacks });
+    client = await CodexAppServerClient.connect(cwd, options);
     const result = await fn(client);
     await client.close();
     return result;
@@ -579,7 +580,7 @@ async function withAppServer({ cwd, env }, callbacks, fn) {
       throw error;
     }
 
-    return withDirectAppServer(cwd, env, fn, callbacks);
+    return withDirectAppServer(cwd, options.env, fn, options.callbacks);
   }
 }
 
@@ -709,19 +710,18 @@ async function checkAvailability(cwd) {
 }
 
 async function checkAuth(cwd) {
-  const client = await CodexAppServerClient.connect(cwd, { env: externalEnv(), reuseExistingBroker: true });
   try {
-    const account = await client.request("account/read", { refreshToken: false });
-    const response = await client.request("config/read", { includeLayers: true, cwd });
-    const keys = ["model", "model_reasoning_effort", "approval_policy", "sandbox_mode", "approvals_reviewer"];
-    const config = Object.fromEntries(keys.map(key => [key, {
-      value: response.config[key] ?? null, source: response.origins?.[key]?.name
-    }]));
-    return { ...authStatus(account, response.config), config };
+    return await withAppServer(cwd, { env: externalEnv(), reuseExistingBroker: true }, async client => {
+      const account = await client.request("account/read", { refreshToken: false });
+      const response = await client.request("config/read", { includeLayers: true, cwd });
+      const keys = ["model", "model_reasoning_effort", "approval_policy", "sandbox_mode", "approvals_reviewer"];
+      const config = Object.fromEntries(keys.map(key => [key, {
+        value: response.config[key] ?? null, source: response.origins?.[key]?.name
+      }]));
+      return { ...authStatus(account, response.config), config };
+    });
   } catch (error) {
     return { authenticated: false, detail: error instanceof Error ? error.message : String(error) };
-  } finally {
-    await client.close();
   }
 }
 
@@ -810,7 +810,7 @@ function reviewTarget({ target, focusText }) {
 async function run(request, callbacks) {
   const { model, signal } = request;
   const review = "target" in request;
-  return withAppServer(request, callbacks, async client => {
+  return withAppServer(request.cwd, { env: request.env, callbacks }, async client => {
     signal.throwIfAborted();
     const { thread, sandboxPolicy, notes } = await delegationSettings(client, request);
     signal.throwIfAborted();

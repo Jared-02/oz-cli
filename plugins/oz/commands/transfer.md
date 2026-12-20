@@ -1,10 +1,9 @@
 ---
-description: Transfer the current Claude Code session into a resumable Codex thread
-argument-hint: "[--source <claude-jsonl>]"
+description: Import a Claude Code transcript into a resumable Codex session
+argument-hint: "[--source <claude-jsonl>] [--json]"
 disable-model-invocation: true
-allowed-tools: Bash(node:*)
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" *)
 ---
 
-!`node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" transfer "$ARGUMENTS"`
-
-Present the command output to the user exactly as returned. Preserve the Codex session ID and the `codex resume <session-id>` command.
+Use the Bash tool to run `node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" transfer --target codex` with the arguments below as separate shell words, quoting each value literally.
+$ARGUMENTS
