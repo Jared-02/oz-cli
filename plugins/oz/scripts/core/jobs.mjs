@@ -25,7 +25,7 @@ export function newJob({ hostSessionId, target, jobClass, request, retention, ti
     id, host: process.env.OZ_HOST ?? "cli", hostSessionId, target, jobClass,
     status: "queued", phase: "queued", workspaceRoot, cwd,
     remoteSessionId: null, remoteTurnId: null, resumeCommand: null, ephemeral: Boolean(request.target),
-    mode, network, addDirs: request.addDirs ?? [], model, effort, depth, title, summary: title,
+    mode, network: request.target ? "native" : network, addDirs: request.addDirs ?? [], model, effort, depth, title, summary: title,
     touchedFiles: [], denials: [], pendingQuestions: [], failureKind: null, errorMessage: null,
     request: { ...request, jobId: id, retention }, output: null, pid: process.pid, logFile,
     createdAt: now, updatedAt: now, completedAt: null
@@ -107,10 +107,11 @@ export async function runJob(job, adapter) {
 
   /** @type {import("./contract").AdapterCallbacks} */
   const callbacks = {
-    onRemoteSession({ remoteSessionId, remoteTurnId }) {
+    onRemoteSession({ remoteSessionId, remoteTurnId, network }) {
       if (!release) lock(remoteSessionId);
       job.remoteSessionId = remoteSessionId;
       job.remoteTurnId = remoteTurnId;
+      if (network) job.network = network;
       job.resumeCommand = job.ephemeral ? null : adapter.formatResumeCommand(remoteSessionId);
       save(job);
     },

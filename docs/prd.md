@@ -507,7 +507,8 @@ interface AdapterCallbacks {
   onProgress(event: { message: string; phase?: string | null }): void; // 写日志并更新 phase
   onLog(title: string, body: string): void;                            // 只写日志的完整内容块
   onEvent(event: unknown): void;                                       // 原始协议事件，逐行写入 <job>.events.ndjson
-  onRemoteSession(ids: { remoteSessionId: string; remoteTurnId: string | null }): void; // 一旦得知即回报，供会话锁、取消与续接使用
+  onRemoteSession(ids: { remoteSessionId: string; remoteTurnId: string | null; network?: "on" | "off" }): void;
+  // 一旦得知即回报，供会话锁、取消与续接使用；network 为目标侧实际生效的网络（如原生审查沿用线程沙箱），由 Core 写回记录
   onDenial(denial: ApprovalDenial): void;
   onQuestion(question: PendingQuestion): void;
 }

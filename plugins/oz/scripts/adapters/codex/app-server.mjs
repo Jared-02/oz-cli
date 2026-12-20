@@ -62,6 +62,8 @@ class AppServerClientBase {
     this.exitError = null;
     /** @type {AppServerNotificationHandler | null} */
     this.notificationHandler = null;
+    /** @type {((message: import("./app-server-protocol").ServerRequest) => void) | null} */
+    this.serverRequestHandler = null;
     this.lineBuffer = "";
     this.transport = "unknown";
 
@@ -126,6 +128,10 @@ class AppServerClientBase {
       return;
     }
 
+    if (this.transport === "broker" && message.method === "broker/runtimeExited") {
+      this.handleExit(new Error(message.params.reason));
+      return;
+    }
     if (message.method) this.options.callbacks?.onEvent(message);
     if (message.id !== undefined && message.method) {
       this.handleServerRequest(message);
@@ -153,6 +159,7 @@ class AppServerClientBase {
   }
 
   handleServerRequest(message) {
+    if (this.serverRequestHandler) return this.serverRequestHandler(message);
     const reply = serverReply(message, this.options.callbacks);
     this.sendMessage(reply);
     this.options.callbacks?.onEvent(reply);

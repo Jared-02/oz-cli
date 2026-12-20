@@ -27,7 +27,9 @@ const interruptibleTurns = new Map();
 	}
 
 function saveState(state) {
-  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
+  const temp = STATE_PATH + "." + process.pid;
+  fs.writeFileSync(temp, JSON.stringify(state, null, 2));
+  fs.renameSync(temp, STATE_PATH);
 }
 
 function requiresExperimental(field, message, state) {
@@ -249,7 +251,7 @@ let finishTurn;
 function scriptedTurn(state, threadId, turnId, payload) {
   send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
   for (const { method, params } of scenario.events ?? []) {
-    send({ method, params: { threadId, turnId, ...params } });
+    send({ method, params: params.thread || params.turn ? params : { threadId, turnId, ...params } });
   }
   if (scenario.exit) {
     fs.writeSync(2, "early stderr " + "x".repeat(5000) + "fixture stderr tail\\n");
@@ -308,6 +310,7 @@ if (args[0] === "login") {
 if (args[0] !== "app-server") {
   process.exit(1);
 }
+fs.appendFileSync(STATE_PATH + ".pids", process.pid + "\\n");
 const bootState = loadState();
 bootState.env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   ["OZ_HOST", "OZ_HOST_SESSION_ID", "OZ_TRANSCRIPT_PATH", "OZ_DEPTH"].includes(key)));
@@ -366,7 +369,7 @@ rl.on("line", (line) => {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: scenario.sandbox ?? { type: "readOnly", networkAccess: false }, reasoningEffort: null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
         break;
       }
@@ -401,7 +404,7 @@ rl.on("line", (line) => {
         const thread = ensureThread(state, message.params.threadId);
         thread.updatedAt = now();
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: scenario.sandbox ?? { type: "readOnly", networkAccess: false }, reasoningEffort: null } });
         break;
       }
 
@@ -507,6 +510,15 @@ rl.on("line", (line) => {
           ? structuredReviewPayload(prompt)
           : taskPayload(prompt);
 
+        if (scenario.lateEvents && state.interrupts?.length) {
+          const previous = state.interrupts.find(entry => entry.threadId === thread.id);
+          send({ method: "item/completed", params: { threadId: thread.id, turnId: previous.turnId,
+            item: { type: "agentMessage", text: "stale message" } } });
+          send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(previous.turnId, "interrupted") } });
+          emitTurnCompleted(thread.id, turnId, []);
+          break;
+        }
+
         if (scenario.events || scenario.requests || scenario.error || scenario.exit) {
           scriptedTurn(state, thread.id, turnId, payload);
           break;
@@ -523,7 +535,7 @@ rl.on("line", (line) => {
           saveState(state);
           const subTurnId = nextTurnId(state);
 
-          send({ method: "thread/started", params: { thread: { ...buildThread(subThreadRecord), name: "design-challenger", agentNickname: "design-challenger" } } });
+          send({ method: "thread/started", params: { thread: { ...buildThread(subThreadRecord), parentThreadId: thread.id, name: "design-challenger", agentNickname: "design-challenger" } } });
           send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
           send({
             method: "item/started",
@@ -668,6 +680,7 @@ rl.on("line", (line) => {
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId
 	        };
+        (state.interrupts ??= []).push(state.lastInterrupt);
 	        saveState(state);
 	        const pending = interruptibleTurns.get(message.params.turnId);
 	        if (pending) {

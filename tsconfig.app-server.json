@@ -17,6 +17,7 @@
     "plugins/oz/scripts/session-lifecycle-hook.mjs",
     "plugins/oz/scripts/core/**/*",
     "plugins/oz/scripts/adapters/codex/app-server.mjs",
+    "plugins/oz/scripts/adapters/codex/app-server-broker.mjs",
     "plugins/oz/scripts/adapters/codex/codex.mjs",
     "plugins/oz/scripts/lib/fs.mjs",
     "plugins/oz/scripts/lib/process.mjs",

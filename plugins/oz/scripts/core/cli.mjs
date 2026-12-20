@@ -150,7 +150,10 @@ export async function main([command, ...args], registry) {
     let title;
     if (review) {
       const input = reviewInput(adapter, options, cwd, text);
-      if (input.target) delete request.addDirs;
+      if (input.target) {
+        delete request.addDirs;
+        request.network = options.network ?? "native";
+      }
       Object.assign(request, input);
       title = summary([options.adversarial ? "Adversarial review" : "Review", text].join(" "));
     } else {

@@ -5,11 +5,14 @@ import os from "node:os";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { sendBrokerShutdown } from "../plugins/oz/scripts/adapters/codex/broker-lifecycle.mjs";
+import { isAlive } from "../plugins/oz/scripts/lib/process.mjs";
+import { CodexAppServerClient } from "../plugins/oz/scripts/adapters/codex/app-server.mjs";
+import { ensureBrokerSession, loadBrokerSession, sendBrokerShutdown } from "../plugins/oz/scripts/adapters/codex/broker-lifecycle.mjs";
 import { listJobs, readJob } from "../plugins/oz/scripts/core/store.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "oz");
@@ -28,6 +31,8 @@ async function waitFor(predicate, { timeoutMs = 5000, intervalMs = 50 } = {}) {
   throw new Error("Timed out waiting for condition.");
 }
 
+const serverPidFiles = [];
+
 test.beforeEach(() => {
   process.env.OZ_HOME = makeTempDir("oz-");
   process.env.XDG_CONFIG_HOME = process.env.APPDATA = makeTempDir();
@@ -39,7 +44,13 @@ test.afterEach(async () => {
     for (const name of fs.readdirSync(dir).filter(name => name.endsWith(".json"))) {
       const session = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
       await sendBrokerShutdown(session.endpoint);
+      await waitFor(() => !isAlive(session.pid));
     }
+  }
+  for (const file of serverPidFiles.splice(0)) {
+    if (!fs.existsSync(file)) continue;
+    const pids = fs.readFileSync(file, "utf8").trim().split("\n").map(Number);
+    await waitFor(() => !pids.some(isAlive));
   }
 });
 
@@ -47,6 +58,7 @@ function fixture(behavior, { direct = false } = {}) {
   const cwd = makeTempDir();
   const bin = makeTempDir();
   installFakeCodex(bin, behavior);
+  serverPidFiles.push(path.join(bin, "fake-codex-state.json.pids"));
   const env = buildEnv(bin);
   // A missing broker endpoint exercises the existing direct transport fallback.
   if (direct) env.CODEX_COMPANION_APP_SERVER_ENDPOINT = "unix:" + path.join(bin, "missing.sock");
@@ -656,6 +668,27 @@ test("full mode notes the ineffective network toggle and a switch to native clea
   assert.deepEqual(state().lastThreadResume.config, { [depthKey]: "1" });
 });
 
+test("native review reports thread network and notes only an explicit --network", () => {
+  const { json, cwd } = direct();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, ".oz.json"), JSON.stringify({ targets: { codex: { network: "on" } } }));
+  const implicit = json(...review);
+  assert.equal(implicit.network, "off");
+  assert.deepEqual(implicit.notes, []);
+  assert.match(readJob(implicit.jobId).output.rendered, /readonly \(network: off\)/);
+  const explicit = json(...review, "--network", "on");
+  assert.equal(explicit.network, "off");
+  assert.match(explicit.notes[0], /--network has no effect/);
+  const adversarial = json(...review, "--adversarial");
+  assert.equal(adversarial.network, "on");
+  assert.equal(json(...task, "--resume", adversarial.jobId, "next").network, "on");
+  const inherited = direct({ sandbox: { type: "workspaceWrite", networkAccess: true } });
+  initGitRepo(inherited.cwd);
+  const native = inherited.json(...review, "--scope", "working-tree", "--mode", "native");
+  assert.equal(native.network, "on");
+  assert.deepEqual(native.notes, []);
+});
+
 test("native review is ephemeral and names its scope, verbatim focus and network limitation", () => {
   const { json, state, cwd } = direct();
   initGitRepo(cwd);
@@ -691,137 +724,143 @@ test("setup reports effective settings and their config layers without guessing 
   assert.match(output, /approvals_reviewer.*auto_review/);
 });
 
-test("direct server requests receive method-specific replies and leave attributed denials", () => {
-  const requests = [
-    { method: "item/commandExecution/requestApproval", params: { itemId: "cmd", command: "build project" } },
-    { method: "item/fileChange/requestApproval", params: { itemId: "patch", grantRoot: "/workspace" } },
-    { method: "item/permissions/requestApproval", params: { itemId: "perm", permissions: { network: { enabled: true } } } },
-    { method: "mcpServer/elicitation/request", params: { mode: "form", serverName: "tools", message: "Pick a color" } },
-    { method: "applyPatchApproval", params: { conversationId: "thr_1", fileChanges: { "sample.txt": {} } } },
-    { method: "execCommandApproval", params: { conversationId: "thr_1", command: ["get", "info"] } },
-    { method: "item/tool/call", params: { tool: "read_document" } },
-    { method: "account/chatgptAuthTokens/refresh", params: { reason: "unauthorized" } },
-    { method: "attestation/generate", params: {} },
-    { method: "future/method", params: { reason: "new" } }
-  ];
-  const { json, state } = direct({ requests });
-  const result = json(...task, "try");
-  const { replies, serverRequests } = state();
-  const job = readJob(result.jobId);
-  assert.equal(replies.length, requests.length);
-  assert.equal(result.denials.length, requests.length);
-  assert.equal(result.status, "completed");
-  for (const [i, request] of serverRequests.entries()) {
-    const denial = job.denials[i];
-    assert.equal(denial.status, "unhandled_request");
-    assert.equal(denial.source, request.method);
-    assert.deepEqual(denial.raw, request.params);
-    assert.ok(denial.action.includes(request.method));
-    assert.match(denial.rationale, /Automatic approval.*interactive confirmation.*declined/);
-    assert.ok(job.output.rendered.includes(denial.rationale));
-    assert.equal(replies[i].id, request.id);
-  }
-  assert.match(job.denials[0].action, /build project/);
-  assert.match(job.denials[4].action, /sample.txt/);
-  assert.match(job.denials[5].action, /get info/);
-  assert.deepEqual(replies[0].result, { decision: "decline" });
-  assert.deepEqual(replies[1].result, { decision: "decline" });
-  assert.deepEqual(replies[2].result, { permissions: {}, scope: "turn" });
-  assert.deepEqual(replies[3].result, { action: "decline", content: null, _meta: null });
-  for (const reply of replies.slice(4, 6)) {
-    assert.deepEqual(reply.result, { decision: { denied: { rejection: job.denials[0].rationale } } });
-  }
-  for (const reply of replies.slice(6)) {
-    assert.equal(reply.error.code, -32601);
-    assert.equal(reply.result, undefined);
-  }
-});
-
-test("direct sync questions are answered per id for both blocking values and preserved with options", () => {
-  const questions = [
-    { id: "color", header: "Color", question: "Which color?", options: [{ label: "Red", description: "Warm" }] },
-    { id: "other", header: "Notes", question: "Any notes?", options: null }
-  ];
-  const requests = [true, false].map(isBlocking => ({
-    method: "item/tool/requestUserInput", params: { itemId: "input", isBlocking, questions }
-  }));
-  const { json, state } = direct({ requests });
-  const result = json(...task, "ask");
-  assert.equal(state().capabilities.experimentalApi, false);
-  assert.deepEqual(result.denials, []);
-  assert.equal(result.pendingQuestions.length, 4);
-  const answer = { answers: ["The delegating agent cannot answer synchronously. The question has been passed on and will be answered after this turn."] };
-  for (const [i, reply] of state().replies.entries()) {
-    assert.deepEqual(reply.result, { answers: { color: answer, other: answer } });
-    for (const [j, question] of questions.entries()) {
-      const { timestamp, ...saved } = result.pendingQuestions[i * 2 + j];
-      assert.ok(timestamp);
-      assert.deepEqual(saved, { ...question, delivery: "sync", isBlocking: i === 0 });
+for (const [transport, connect] of [["direct", direct], ["broker", fixture]]) {
+  test(transport + " server requests receive method-specific replies and leave attributed denials", () => {
+    const requests = [
+      { method: "item/commandExecution/requestApproval", params: { itemId: "cmd", command: "build project" } },
+      { method: "item/fileChange/requestApproval", params: { itemId: "patch", grantRoot: "/workspace" } },
+      { method: "item/permissions/requestApproval", params: { itemId: "perm", permissions: { network: { enabled: true } } } },
+      { method: "mcpServer/elicitation/request", params: { turnId: null, mode: "form", serverName: "tools", message: "Pick a color" } },
+      { method: "applyPatchApproval", params: { conversationId: "thr_1", fileChanges: { "sample.txt": {} } } },
+      { method: "execCommandApproval", params: { conversationId: "thr_1", command: ["get", "info"] } },
+      { method: "item/tool/call", params: { tool: "read_document" } },
+      { method: "account/chatgptAuthTokens/refresh", params: { reason: "unauthorized" } },
+      { method: "attestation/generate", params: {} },
+      { method: "future/method", params: { reason: "new" } }
+    ];
+    const { json, state } = connect({ requests });
+    const result = json(...task, "try");
+    const { replies: received, serverRequests } = state();
+    assert.equal(received.length, requests.length);
+    const replies = serverRequests.map(request => received.find(reply => reply.id === request.id));
+    const job = readJob(result.jobId);
+    // Refresh, attestation and unknown requests have no ownership fields.
+    // The broker answers these locally, without attaching them to this job.
+    const owned = transport === "broker" ? requests.slice(0, 7) : requests;
+    assert.equal(result.denials.length, owned.length);
+    assert.equal(result.status, "completed");
+    for (const [i, request] of serverRequests.slice(0, owned.length).entries()) {
+      const denial = job.denials[i];
+      assert.equal(denial.status, "unhandled_request");
+      assert.equal(denial.source, request.method);
+      assert.deepEqual(denial.raw, request.params);
+      assert.ok(denial.action.includes(request.method));
+      assert.match(denial.rationale, /Automatic approval.*interactive confirmation.*declined/);
+      assert.ok(job.output.rendered.includes(denial.rationale));
+      assert.equal(replies[i].id, request.id);
     }
-  }
-  const output = readJob(result.jobId).output.rendered;
-  assert.match(output, /Which color\?/);
-  assert.match(output, /Red — Warm/);
-  assert.match(output, /Any notes\?/);
-});
+    assert.match(job.denials[0].action, /build project/);
+    assert.match(job.denials[4].action, /sample.txt/);
+    assert.match(job.denials[5].action, /get info/);
+    assert.deepEqual(replies[0].result, { decision: "decline" });
+    assert.deepEqual(replies[1].result, { decision: "decline" });
+    assert.deepEqual(replies[2].result, { permissions: {}, scope: "turn" });
+    assert.deepEqual(replies[3].result, { action: "decline", content: null, _meta: null });
+    for (const reply of replies.slice(4, 6)) {
+      assert.deepEqual(reply.result, { decision: { denied: { rejection: job.denials[0].rationale } } });
+    }
+    for (const reply of replies.slice(6)) {
+      assert.equal(reply.error.code, -32601);
+      assert.equal(reply.result, undefined);
+    }
+  });
 
-test("direct async agentMessage questions appear once each alongside the main answer", () => {
-  const item = {
-    type: "agentMessage", id: "notice", delivery: "async", text: "Proceeding with defaults",
-    questions: [{ title: "Destination?", options: ["Here", "There"] }, { title: "Other details?", options: null }]
-  };
-  const { json, cli } = direct({ events: ["item/started", "item/completed"].map(method => ({ method, params: { item } })) });
-  const job = json(...task, "ask");
-  const result = json("result", job.jobId);
-  assert.match(result.finalMessage, /Handled the requested task/);
-  assert.equal(result.pendingQuestions.length, 2);
-  assert.equal(result.pendingQuestions[0].delivery, "async");
-  assert.equal(result.pendingQuestions[0].question, "Destination?");
-  assert.deepEqual(result.pendingQuestions[0].options, [
-    { label: "Here", description: null }, { label: "There", description: null }
-  ]);
-  assert.equal(result.pendingQuestions[1].options, null);
-  assert.match(cli("result", job.jobId).stdout, /Destination\?[\s\S]*There[\s\S]*Other details\?/);
-});
+  test(transport + " sync questions are answered per id for both blocking values and preserved with options", () => {
+    const questions = [
+      { id: "color", header: "Color", question: "Which color?", options: [{ label: "Red", description: "Warm" }] },
+      { id: "other", header: "Notes", question: "Any notes?", options: null }
+    ];
+    const requests = [true, false].map(isBlocking => ({
+      method: "item/tool/requestUserInput", params: { itemId: "input", isBlocking, questions }
+    }));
+    const { json, state } = connect({ requests });
+    const result = json(...task, "ask");
+    assert.equal(state().capabilities.experimentalApi, false);
+    assert.deepEqual(result.denials, []);
+    assert.equal(result.pendingQuestions.length, 4);
+    const answer = { answers: ["The delegating agent cannot answer synchronously. The question has been passed on and will be answered after this turn."] };
+    for (const [i, reply] of state().replies.entries()) {
+      assert.deepEqual(reply.result, { answers: { color: answer, other: answer } });
+      for (const [j, question] of questions.entries()) {
+        const { timestamp, ...saved } = result.pendingQuestions[i * 2 + j];
+        assert.ok(timestamp);
+        assert.deepEqual(saved, { ...question, delivery: "sync", isBlocking: i === 0 });
+      }
+    }
+    const output = readJob(result.jobId).output.rendered;
+    assert.match(output, /Which color\?/);
+    assert.match(output, /Red — Warm/);
+    assert.match(output, /Any notes\?/);
+  });
 
-test("direct auto-review preserves denied, timedOut and aborted events and logs warnings only", () => {
-  const method = "item/autoApprovalReview/completed";
-  const denial = {
-    reviewId: "review-A", action: { type: "command", command: "sample --test", cwd: "/cwd" },
-    decisionSource: "agent", review: { status: "denied", riskLevel: "high", userAuthorization: "low", rationale: "Specific denial." }
-  };
-  const events = [
-    { method: "item/autoApprovalReview/started", params: { reviewId: "review-A" } },
-    { method: "autoApprovalReview/strictReviewRequired", params: {} },
-    { method: "guardianWarning", params: { message: "Review warning" } },
-    { method, params: denial },
-    { method, params: { review: { status: "timedOut" }, action: { type: "networkAccess", target: "example.org" } } },
-    { method, params: { review: { status: "aborted" } } },
-    { method, params: { review: { status: "approved" } } },
-    { method, params: { newField: "unexpected shape" } }
-  ];
-  const { json } = direct({ events });
-  const result = json(...task, "try");
-  assert.equal(result.status, "completed");
-  assert.deepEqual(result.denials.map(d => d.status), ["denied", "timedOut", "aborted"]);
-  const job = readJob(result.jobId);
-  const [first, second, third] = job.denials;
-  assert.equal(first.reviewId, denial.reviewId);
-  assert.equal(first.action, "sample --test");
-  assert.equal(first.source, "agent");
-  assert.equal(first.riskLevel, "high");
-  assert.equal(first.userAuthorization, "low");
-  assert.equal(first.rationale, "Specific denial.");
-  assert.deepEqual(first.raw, { ...denial, threadId: job.remoteSessionId, turnId: job.remoteTurnId });
-  assert.equal(second.action, "example.org");
-  for (const key of ["reviewId", "riskLevel", "userAuthorization", "action", "rationale", "source"]) assert.equal(third[key], null);
-  assert.match(job.output.rendered, /sample --test.*high.*low.*Specific denial/);
-  assert.doesNotMatch(job.output.rendered, /Review warning|strictReviewRequired|Review\/started/);
-  const log = fs.readFileSync(job.logFile, "utf8");
-  assert.match(log, /Review warning/);
-  assert.match(log, /strictReviewRequired/);
-  assert.match(log, /autoApprovalReview\/started/);
-});
+  test(transport + " async agentMessage questions appear once each alongside the main answer", () => {
+    const item = {
+      type: "agentMessage", id: "notice", delivery: "async", text: "Proceeding with defaults",
+      questions: [{ title: "Destination?", options: ["Here", "There"] }, { title: "Other details?", options: null }]
+    };
+    const { json, cli } = connect({ events: ["item/started", "item/completed"].map(method => ({ method, params: { item } })) });
+    const job = json(...task, "ask");
+    const result = json("result", job.jobId);
+    assert.match(result.finalMessage, /Handled the requested task/);
+    assert.equal(result.pendingQuestions.length, 2);
+    assert.equal(result.pendingQuestions[0].delivery, "async");
+    assert.equal(result.pendingQuestions[0].question, "Destination?");
+    assert.deepEqual(result.pendingQuestions[0].options, [
+      { label: "Here", description: null }, { label: "There", description: null }
+    ]);
+    assert.equal(result.pendingQuestions[1].options, null);
+    assert.match(cli("result", job.jobId).stdout, /Destination\?[\s\S]*There[\s\S]*Other details\?/);
+  });
+
+  test(transport + " auto-review preserves denied, timedOut and aborted events and logs warnings only", () => {
+    const method = "item/autoApprovalReview/completed";
+    const denial = {
+      reviewId: "review-A", action: { type: "command", command: "sample --test", cwd: "/cwd" },
+      decisionSource: "agent", review: { status: "denied", riskLevel: "high", userAuthorization: "low", rationale: "Specific denial." }
+    };
+    const events = [
+      { method: "item/autoApprovalReview/started", params: { reviewId: "review-A" } },
+      { method: "autoApprovalReview/strictReviewRequired", params: {} },
+      { method: "guardianWarning", params: { message: "Review warning" } },
+      { method, params: denial },
+      { method, params: { review: { status: "timedOut" }, action: { type: "networkAccess", target: "example.org" } } },
+      { method, params: { review: { status: "aborted" } } },
+      { method, params: { review: { status: "approved" } } },
+      { method, params: { newField: "unexpected shape" } }
+    ];
+    const { json } = connect({ events });
+    const result = json(...task, "try");
+    assert.equal(result.status, "completed");
+    assert.deepEqual(result.denials.map(d => d.status), ["denied", "timedOut", "aborted"]);
+    const job = readJob(result.jobId);
+    const [first, second, third] = job.denials;
+    assert.equal(first.reviewId, denial.reviewId);
+    assert.equal(first.action, "sample --test");
+    assert.equal(first.source, "agent");
+    assert.equal(first.riskLevel, "high");
+    assert.equal(first.userAuthorization, "low");
+    assert.equal(first.rationale, "Specific denial.");
+    assert.deepEqual(first.raw, { ...denial, threadId: job.remoteSessionId, turnId: job.remoteTurnId });
+    assert.equal(second.action, "example.org");
+    for (const key of ["reviewId", "riskLevel", "userAuthorization", "action", "rationale", "source"]) assert.equal(third[key], null);
+    assert.match(job.output.rendered, /sample --test.*high.*low.*Specific denial/);
+    assert.doesNotMatch(job.output.rendered, /Review warning|strictReviewRequired|Review\/started/);
+    const log = fs.readFileSync(job.logFile, "utf8");
+    assert.match(log, /Review warning/);
+    assert.match(log, /strictReviewRequired/);
+    assert.match(log, /autoApprovalReview\/started/);
+  });
+}
 
 for (const [kind, variants] of Object.entries({
   usage_limit: ["usageLimitExceeded", "sessionBudgetExceeded", "projectSpendLimitExceeded", "futureSpendLimitExceeded"],
@@ -903,4 +942,207 @@ test("verbose output keeps large command payloads and raw request bodies on disk
   assert.ok(messages.some(m => m.params?.item?.aggregatedOutput === data));
   assert.ok(messages.some(m => m.params?.arguments?.data === data));
   assert.equal(readJob(job.jobId).denials[0].raw.arguments.data, data);
+});
+
+async function brokerClient(t, { cwd, env }) {
+  const client = await CodexAppServerClient.connect(cwd, { env });
+  t.after(() => client.close());
+  assert.equal(client.transport, "broker");
+  return client;
+}
+
+function startTurn(client, threadId) {
+  return client.request("turn/start", { threadId, input: [{ type: "text", text: "check", text_elements: [] }] });
+}
+
+test("broker declines requests with an unowned thread, conversation or mismatched turn", () => {
+  const requests = [
+    { method: "item/permissions/requestApproval", params: { threadId: "unowned" } },
+    { method: "execCommandApproval", params: { conversationId: "unowned", command: ["test"] } },
+    { method: "item/fileChange/requestApproval", params: { turnId: "old-turn" } },
+    { method: "item/commandExecution/requestApproval", params: { threadId: "unowned", turnId: null } }
+  ];
+  const { state, json } = fixture({ requests });
+  assert.deepEqual(json(...task, "start").denials, []);
+  const replies = state().replies;
+  assert.equal(replies.length, 4);
+  assert.deepEqual(replies[0].result, { permissions: {}, scope: "turn" });
+  assert.match(replies[1].result.decision.denied.rejection, /declined/);
+  assert.deepEqual(replies[2].result, { decision: "decline" });
+  assert.deepEqual(replies[3].result, { decision: "decline" });
+});
+
+test("broker routes by owner across sockets and accepts replies only from the matching socket", async t => {
+  const requests = [
+    { method: "mcpServer/elicitation/request", params: { threadId: "thr_1", turnId: null } },
+    { method: "applyPatchApproval", params: { conversationId: "thr_1" } },
+    { method: "item/fileChange/requestApproval", params: {} }
+  ];
+  const events = [
+    { method: "guardianWarning", params: { threadId: "thr_1", turnId: null, message: "first only" } },
+    { method: "guardianWarning", params: { message: "second only" } }
+  ];
+  const f = fixture({ events, requests });
+  const a = await brokerClient(t, f);
+  const b = await brokerClient(t, f);
+  const warnings = [], forwarded = [];
+  for (const [client, name] of [[a, "first"], [b, "second"]]) {
+    client.setNotificationHandler(message => {
+      if (message.method === "guardianWarning") warnings.push([name, message.params.message]);
+    });
+    client.serverRequestHandler = message => forwarded.push({ client, message });
+  }
+  await a.request("thread/start", {});
+  const { thread } = await b.request("thread/start", {});
+  await startTurn(b, thread.id);
+  await waitFor(() => forwarded.length === 3);
+  assert.deepEqual(warnings.sort(), [["first", "first only"], ["second", "second only"]]);
+  assert.equal(forwarded.filter(entry => entry.client === a).length, 2);
+  assert.equal(new Set(forwarded.map(entry => entry.message.id)).size, 3);
+  const firstId = forwarded.find(entry => entry.client === a).message.id;
+  b.sendMessage({ id: firstId, result: { wrongOwner: true } });
+  // A second call on b is a barrier for the preceding reply.
+  await assert.rejects(b.request("config/read", {}), /busy/);
+  assert.deepEqual(f.state().replies, []);
+  for (const { client, message } of forwarded.reverse()) {
+    assert.ok(!f.state().serverRequests.some(request => request.id === message.id));
+    client.sendMessage({ id: message.id, result: { from: message.method } });
+  }
+  await waitFor(() => f.state().replies.length === 3);
+  const { serverRequests, replies } = f.state();
+  for (const request of serverRequests) {
+    assert.deepEqual(replies.find(r => r.id === request.id).result, { from: request.method });
+  }
+});
+
+test("broker owns a detached review thread through its returned reviewThreadId", async t => {
+  const client = await brokerClient(t, fixture());
+  const { thread } = await client.request("thread/start", {});
+  const messages = [];
+  client.setNotificationHandler(message => messages.push(message));
+  const result = await client.request("review/start", {
+    threadId: thread.id, target: { type: "uncommittedChanges" }, delivery: "detached"
+  });
+  assert.notEqual(result.reviewThreadId, thread.id);
+  await waitFor(() => messages.some(message => message.method === "turn/completed"));
+  assert.ok(messages.some(message => message.params.thread?.id === result.reviewThreadId));
+  assert.ok(messages.some(message => message.params.threadId === result.reviewThreadId &&
+    message.params.item?.type === "exitedReviewMode"));
+});
+
+test("broker disconnect interrupts parent and subagent turns, declines pending requests and drops late events", async t => {
+  const events = [
+    { method: "thread/started", params: { thread: { id: "linked", parentThreadId: "thr_1" } } },
+    { method: "thread/started", params: { thread: {
+      id: "spawned", source: { subAgent: { thread_spawn: { parent_thread_id: "thr_1" } } }
+    } } },
+    { method: "item/started", params: { item: { type: "collabAgentToolCall", receiverThreadIds: ["receiver"] } } },
+    ...["linked", "spawned", "receiver"].map(threadId => ({
+      method: "turn/started", params: { threadId, turn: { id: threadId + "-turn", status: "inProgress" } }
+    }))
+  ];
+  const requests = [
+    { method: "item/permissions/requestApproval", params: {} },
+    ...["linked", "spawned", "receiver"].map(threadId => ({
+      method: "item/fileChange/requestApproval", params: { threadId, turnId: threadId + "-turn" }
+    }))
+  ];
+  const f = fixture({ events, requests, lateEvents: true });
+  const first = await brokerClient(t, f);
+  const forwarded = [];
+  first.serverRequestHandler = message => forwarded.push(message);
+  const { thread } = await first.request("thread/start", {});
+  const { turn } = await startTurn(first, thread.id);
+  await waitFor(() => forwarded.length === 4);
+  first.socket.destroy();
+  await waitFor(() => f.state().interrupts?.length === 4 && f.state().replies.length === 4);
+  const { interrupts, replies } = f.state();
+  assert.deepEqual(interrupts.map(i => i.turnId).sort(), ["linked-turn", "receiver-turn", "spawned-turn", turn.id]);
+  assert.deepEqual(replies[0].result, { permissions: {}, scope: "turn" });
+  for (const reply of replies.slice(1)) assert.deepEqual(reply.result, { decision: "decline" });
+  const second = await brokerClient(t, f);
+  const messages = [];
+  second.setNotificationHandler(message => messages.push(message));
+  await second.request("thread/resume", { threadId: thread.id });
+  const next = await startTurn(second, thread.id);
+  await waitFor(() => messages.some(message => message.method === "turn/completed" && message.params.turn.id === next.turn.id));
+  assert.doesNotMatch(JSON.stringify(messages), /stale message/);
+  assert.ok(!messages.some(message => message.params.turn?.id === turn.id));
+  assert.equal(f.state().appServerStarts, 1);
+});
+
+test("simultaneous cold starts publish only one broker for a workspace", async () => {
+  const { cwd, env, state } = fixture();
+  const starts = await Promise.all([ensureBrokerSession(cwd, { env }), ensureBrokerSession(cwd, { env })]);
+  const session = loadBrokerSession(cwd);
+  assert.deepEqual(new Set(starts.filter(Boolean).map(start => start.endpoint)), new Set([session.endpoint]));
+  assert.equal(state().appServerStarts, 1);
+});
+
+test("broker shutdown preserves a replacement state record", async t => {
+  const f = fixture();
+  await brokerClient(t, f);
+  const session = loadBrokerSession(f.cwd);
+  const dir = path.join(process.env.OZ_HOME, "brokers");
+  const file = path.join(dir, fs.readdirSync(dir)[0]);
+  const replacement = { ...session, endpoint: session.endpoint + "-replacement" };
+  fs.writeFileSync(file, JSON.stringify(replacement));
+  await sendBrokerShutdown(session.endpoint);
+  await waitFor(() => !isAlive(session.pid));
+  assert.deepEqual(loadBrokerSession(f.cwd), replacement);
+  fs.unlinkSync(file);
+});
+
+test("broker idle TTL waits for the last client then removes the endpoint, PID and record", async t => {
+  const f = fixture();
+  f.env.OZ_BROKER_IDLE_MS = "250";
+  const client = await brokerClient(t, f);
+  const session = loadBrokerSession(f.cwd);
+  await sleep(400);
+  assert.equal(loadBrokerSession(f.cwd).pid, session.pid);
+  assert.equal(fs.existsSync(session.pidFile), true);
+  await client.close();
+  await waitFor(() => !isAlive(session.pid));
+  assert.equal(loadBrokerSession(f.cwd), null);
+  assert.equal(fs.existsSync(session.pidFile), false);
+  if (process.platform !== "win32") assert.equal(fs.existsSync(session.endpoint.slice(5)), false);
+});
+
+test("broker upstream crash reports runtime_exited to clients and the next call starts fresh", async t => {
+  const f = fixture({ exit: "process" });
+  const observer = await brokerClient(t, f);
+  const session = loadBrokerSession(f.cwd);
+  const result = f.cli(...task, "first", "--json");
+  assert.equal(result.status, 1, result.stderr);
+  const job = JSON.parse(result.stdout);
+  assert.equal(job.failureKind, "runtime_exited");
+  assert.match(job.errorMessage, /fixture stderr tail/);
+  assert.equal(readJob(job.jobId).status, "failed");
+  await waitFor(() => observer.exitResolved && !isAlive(session.pid));
+  assert.match(observer.exitError.message, /fixture stderr tail/);
+  assert.equal(loadBrokerSession(f.cwd), null);
+  assert.equal(fs.existsSync(session.pidFile), false);
+  installFakeCodex(f.env.PATH.split(path.delimiter)[0]);
+  assert.equal(f.json(...task, "next").status, "completed");
+  assert.notEqual(loadBrokerSession(f.cwd).pid, session.pid);
+  assert.equal(f.state().appServerStarts, 2);
+});
+
+test("concurrent second task falls back to direct and leaves the broker turn running", async () => {
+  const { json, state, cwd } = fixture("interruptible-slow-task");
+  const first = json(...task, "--background", "first");
+  await waitFor(() => readJob(first.jobId).remoteTurnId);
+  const original = state().lastTurnStart.pid;
+  const session = loadBrokerSession(cwd);
+  const second = json(...task, "--background", "second");
+  await waitFor(() => readJob(second.jobId).remoteTurnId);
+  const other = state().lastTurnStart.pid;
+  assert.notEqual(original, other);
+  assert.equal(state().appServerStarts, 2);
+  assert.equal(loadBrokerSession(cwd).pid, session.pid);
+  assert.equal(json("cancel", second.jobId).status, "cancelled");
+  assert.equal(state().lastInterrupt.pid, other);
+  assert.equal(readJob(first.jobId).status, "running");
+  assert.equal(json("cancel", first.jobId).status, "cancelled");
+  assert.equal(state().lastInterrupt.pid, original);
 });

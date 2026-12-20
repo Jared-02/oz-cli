@@ -129,7 +129,7 @@ export interface AdapterCallbacks {
   onProgress(event: { message: string; phase?: string | null }): void;
   onEvent(event: unknown): void;
   onLog(title: string, body: string): void;
-  onRemoteSession(ids: { remoteSessionId: string; remoteTurnId: string | null }): void;
+  onRemoteSession(ids: { remoteSessionId: string; remoteTurnId: string | null; network?: "on" | "off" }): void;
   onDenial(denial: ApprovalDenial): void;
   onQuestion(question: PendingQuestion): void;
 }

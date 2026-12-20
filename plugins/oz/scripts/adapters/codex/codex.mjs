@@ -68,7 +68,7 @@ async function delegationSettings(client, request) {
   // merges with the user's other shell_environment_policy.set entries.
   const config = { "shell_environment_policy.set.OZ_DEPTH": String(depth) };
   if (review) {
-    notes.push("Native review uses the thread's network settings. --network has no effect.");
+    if (network !== "native") notes.push("Native review uses the thread's network settings. --network has no effect.");
     if (request.effort !== null) config["model_reasoning_effort"] = request.effort;
   }
 
@@ -819,7 +819,15 @@ async function run(request, callbacks) {
       ? await client.request("thread/resume", { ...thread, threadId: resume })
       : await client.request("thread/start", { ...thread, serviceName: "oz", ephemeral: review });
     const threadId = response.thread.id;
-    callbacks.onRemoteSession({ remoteSessionId: threadId, remoteTurnId: null });
+    /** @type {"on" | "off" | undefined} */
+    let network;
+    if (review) {
+      // review/start inherits the effective thread sandbox.
+      const policy = response.sandbox;
+      const enabled = policy.type === "dangerFullAccess" || policy.networkAccess === true || policy.networkAccess === "enabled";
+      network = enabled ? "on" : "off";
+    }
+    callbacks.onRemoteSession({ remoteSessionId: threadId, remoteTurnId: null, network });
     if (!review && !resume) {
       await client.request("thread/name/set", { threadId, name: buildTaskThreadName(request.prompt) });
     }
