@@ -20,7 +20,7 @@ export interface ApprovalDenial {
   riskLevel?: string | null;
   userAuthorization?: string | null;
   action?: string | null;
-  rationale: string;
+  rationale: string | null;
   source?: string | null;
   raw?: unknown;
   timestamp: string;
@@ -64,7 +64,7 @@ export interface JobRecord {
   failureKind: FailureKind | null;
   errorMessage: string | null;
   request: Record<string, unknown>;
-  output: { finalMessage: string; rendered: string } | null;
+  output: { finalMessage: string; rendered: string; notes: string[] } | null;
   pid: number | null;
   logFile: string;
   createdAt: string;
@@ -77,7 +77,12 @@ export interface TargetAdapter {
   readonly displayName: string;
 
   checkAvailability(cwd: string): Promise<{ available: boolean; version?: string; detail: string }>;
-  checkAuth(cwd: string): Promise<{ authenticated: boolean; provider?: string; detail: string }>;
+  checkAuth(cwd: string): Promise<{
+    authenticated: boolean;
+    provider?: string;
+    detail: string;
+    config?: Record<string, { value: unknown; source?: unknown }>;
+  }>;
 
   runTask(request: AdapterTaskRequest, callbacks: AdapterCallbacks): Promise<AdapterTaskResult>;
   runReview?(request: AdapterReviewRequest, callbacks: AdapterCallbacks): Promise<AdapterReviewResult>;
@@ -122,6 +127,7 @@ export interface AdapterReviewRequest {
 
 export interface AdapterCallbacks {
   onProgress(event: { message: string; phase?: string | null }): void;
+  onEvent(event: unknown): void;
   onLog(title: string, body: string): void;
   onRemoteSession(ids: { remoteSessionId: string; remoteTurnId: string | null }): void;
   onDenial(denial: ApprovalDenial): void;

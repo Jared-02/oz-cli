@@ -1,16 +1,14 @@
 // Modified for oz.
 /**
+ * @typedef {Awaited<ReturnType<typeof CodexAppServerClient.connect>>} AppServerClient
  * @typedef {import("./app-server-protocol").AppServerNotification} AppServerNotification
  * @typedef {import("./app-server-protocol").ReviewTarget} ReviewTarget
  * @typedef {import("./app-server-protocol").ThreadItem} ThreadItem
- * @typedef {import("./app-server-protocol").ThreadResumeParams} ThreadResumeParams
  * @typedef {import("./app-server-protocol").ThreadStartParams} ThreadStartParams
  * @typedef {import("./app-server-protocol").Turn} Turn
  * @typedef {import("./app-server-protocol").UserInput} UserInput
- * @typedef {((update: string | { message: string, phase: string | null, threadId?: string | null, turnId?: string | null, stderrMessage?: string | null, logTitle?: string | null, logBody?: string | null }) => void)} ProgressReporter
  * @typedef {{
  *   threadId: string,
- *   rootThreadId: string,
  *   threadIds: Set<string>,
  *   threadTurnIds: Map<string, string>,
  *   threadLabels: Map<string, string>,
@@ -27,12 +25,9 @@
  *   completionTimer: ReturnType<typeof setTimeout> | null,
  *   lastAgentMessage: string,
  *   reviewText: string,
- *   reasoningSummary: string[],
- *   error: { message: string } | null,
- *   messages: Array<{ lifecycle: string, phase: string | null, text: string }>,
+ *   runtimeError: string | null,
  *   fileChanges: ThreadItem[],
- *   commandExecutions: ThreadItem[],
- *   onProgress: ProgressReporter | null
+ *   callbacks: import("../../core/contract").AdapterCallbacks
  * }} TurnCaptureState
  */
 import crypto from "node:crypto";
@@ -42,13 +37,13 @@ import path from "node:path";
 
 import { readJsonFile } from "../../lib/fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
+import { recordReview } from "./interactions.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { agentEnv } from "../../core/config.mjs";
 import { resolveClaudeSessionPath } from "./claude-session-transfer.mjs";
 import { binaryAvailable } from "../../lib/process.mjs";
 
-const SERVICE_NAME = "claude_code_codex_plugin";
-const TASK_THREAD_PREFIX = "Codex Companion Task";
+const TASK_THREAD_PREFIX = "oz";
 const EXTERNAL_AGENT_IMPORT_COMPLETED = "externalAgentConfig/import/completed";
 const EXTERNAL_AGENT_IMPORT_TIMEOUT_MS = 2 * 60 * 1000;
 
@@ -60,27 +55,59 @@ function cleanCodexStderr(stderr) {
     .join("\n");
 }
 
-/** @returns {ThreadStartParams} */
-function buildThreadParams(cwd, options = {}) {
-  return {
-    cwd,
-    model: options.model ?? null,
-    approvalPolicy: options.approvalPolicy ?? "never",
-    sandbox: options.sandbox ?? "read-only",
-    serviceName: SERVICE_NAME,
-    ephemeral: options.ephemeral ?? true
-  };
-}
+/**
+ * @param {AppServerClient} client
+ * @param {import("../../core/contract").AdapterTaskRequest | import("../../core/contract").AdapterReviewRequest} request
+ */
+async function delegationSettings(client, request) {
+  const { cwd, mode, model, network, depth } = request;
+  const review = "target" in request;
+  const addDirs = review ? [] : request.addDirs;
+  const notes = [];
+  // B6 live probe: verify per-thread injection and that this dotted key
+  // merges with the user's other shell_environment_policy.set entries.
+  const config = { "shell_environment_policy.set.OZ_DEPTH": String(depth) };
+  if (review) {
+    notes.push("Native review uses the thread's network settings. --network has no effect.");
+    if (request.effort !== null) config["model_reasoning_effort"] = request.effort;
+  }
 
-/** @returns {ThreadResumeParams} */
-function buildResumeParams(threadId, cwd, options = {}) {
-  return {
-    threadId,
-    cwd,
-    model: options.model ?? null,
-    approvalPolicy: options.approvalPolicy ?? "never",
-    sandbox: options.sandbox ?? "read-only"
-  };
+  /** @type {ThreadStartParams} */
+  const thread = { cwd, model, config, sandbox: null, approvalPolicy: null, approvalsReviewer: null };
+  /** @type {import("./app-server-protocol").TurnStartParams["sandboxPolicy"]} */
+  let sandboxPolicy = null;
+  let writableRoots;
+  if (mode === "auto" || (mode === "native" && addDirs.length)) {
+    const response = await client.request("config/read", { cwd, includeLayers: false });
+    const roots = response.config.sandbox_workspace_write?.writable_roots ?? [];
+    writableRoots = [...new Set([...roots, ...addDirs])];
+  }
+  const networkAccess = network === "on";
+  if (mode === "native") {
+    if (!review && network !== "native") config["sandbox_workspace_write.network_access"] = networkAccess;
+    if (addDirs.length) config["sandbox_workspace_write.writable_roots"] = writableRoots;
+    if (!review && (network !== "native" || addDirs.length)) {
+      notes.push("Native --network and --add-dir overrides apply only if the configured sandbox is workspace-write.");
+    }
+  } else if (mode === "full") {
+    thread.sandbox = "danger-full-access";
+    thread.approvalPolicy = "never";
+    sandboxPolicy = { type: "dangerFullAccess" };
+    notes.push("Full access has no network restriction. --network has no effect.");
+  } else {
+    thread.approvalPolicy = "on-request";
+    thread.approvalsReviewer = "auto_review";
+    if (mode === "readonly") {
+      thread.sandbox = "read-only";
+      sandboxPolicy = { type: "readOnly", networkAccess };
+      if (addDirs.length) notes.push("The read-only sandbox has no writable roots. --add-dir has no effect.");
+    } else {
+      thread.sandbox = "workspace-write";
+      sandboxPolicy = { type: "workspaceWrite", writableRoots, networkAccess,
+        excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+    }
+  }
+  return { thread, sandboxPolicy, notes };
 }
 
 /** @returns {UserInput[]} */
@@ -172,50 +199,8 @@ function extractReasoningSections(value) {
   return [];
 }
 
-function mergeReasoningSections(existingSections, nextSections) {
-  const merged = [];
-  for (const section of [...existingSections, ...nextSections]) {
-    const normalized = normalizeReasoningText(section);
-    if (!normalized || merged.includes(normalized)) {
-      continue;
-    }
-    merged.push(normalized);
-  }
-  return merged;
-}
-
-/**
- * @param {ProgressReporter | null | undefined} onProgress
- * @param {string | null | undefined} message
- * @param {string | null | undefined} [phase]
- */
-function emitProgress(onProgress, message, phase = null, extra = {}) {
-  if (!onProgress || !message) {
-    return;
-  }
-  if (!phase && Object.keys(extra).length === 0) {
-    onProgress(message);
-    return;
-  }
-  onProgress({ message, phase, ...extra });
-}
-
-function emitLogEvent(onProgress, options = {}) {
-  if (!onProgress) {
-    return;
-  }
-
-  onProgress({
-    message: options.message ?? "",
-    phase: options.phase ?? null,
-    stderrMessage: options.stderrMessage ?? null,
-    logTitle: options.logTitle ?? null,
-    logBody: options.logBody ?? null
-  });
-}
-
 function labelForThread(state, threadId) {
-  if (!threadId || threadId === state.rootThreadId || threadId === state.threadId) {
+  if (!threadId || threadId === state.threadId) {
     return null;
   }
   return state.threadLabels.get(threadId) ?? threadId;
@@ -311,7 +296,6 @@ function createTurnCaptureState(threadId, options = {}) {
 
   return {
     threadId,
-    rootThreadId: threadId,
     threadIds: new Set([threadId]),
     threadTurnIds: new Map(),
     threadLabels: new Map(),
@@ -328,12 +312,9 @@ function createTurnCaptureState(threadId, options = {}) {
     completionTimer: null,
     lastAgentMessage: "",
     reviewText: "",
-    reasoningSummary: [],
-    error: null,
-    messages: [],
+    runtimeError: null,
     fileChanges: [],
-    commandExecutions: [],
-    onProgress: options.onProgress ?? null
+    callbacks: options.callbacks
   };
 }
 
@@ -365,7 +346,7 @@ function completeTurn(state, turn = null, options = {}) {
   }
 
   if (options.inferred) {
-    emitProgress(state.onProgress, "Turn completion inferred after the main thread finished and subagent work drained.", "finalizing");
+    state.callbacks.onProgress({ message: "Turn completion inferred after the main thread finished and subagent work drained.", phase: "finalizing" });
   }
 
   state.resolveCompletion(state);
@@ -419,72 +400,39 @@ function recordItem(state, item, lifecycle, threadId = null) {
     }
   }
 
+  if (lifecycle !== "completed") return;
+  const label = labelForThread(state, threadId);
+  const { onQuestion, onLog } = state.callbacks;
   if (item.type === "agentMessage") {
-    state.messages.push({
-      lifecycle,
-      phase: item.phase ?? null,
-      text: item.text ?? ""
-    });
-    if (item.text) {
-      if (!threadId || threadId === state.threadId) {
-        state.lastAgentMessage = item.text;
-        if (lifecycle === "completed" && item.phase === "final_answer") {
-          state.finalAnswerSeen = true;
-          scheduleInferredCompletion(state);
-        }
-      }
-      if (lifecycle === "completed") {
-        const sourceLabel = labelForThread(state, threadId);
-        emitLogEvent(state.onProgress, {
-          message: sourceLabel ? `Subagent ${sourceLabel}: ${shorten(item.text, 96)}` : `Assistant message captured: ${shorten(item.text, 96)}`,
-          stderrMessage: null,
-          phase: item.phase === "final_answer" ? "finalizing" : null,
-          logTitle: sourceLabel ? `Subagent ${sourceLabel} message` : "Assistant message",
-          logBody: item.text
+    if (item.delivery === "async") {
+      for (const question of item.questions ?? []) {
+        onQuestion({
+          delivery: "async", id: null, header: null, question: question.title,
+          options: question.options?.map(label => ({ label, description: null })) ?? null,
+          isBlocking: null, timestamp: new Date().toISOString()
         });
       }
     }
-    return;
-  }
-
-  if (item.type === "exitedReviewMode") {
-    state.reviewText = item.review ?? "";
-    if (lifecycle === "completed" && item.review) {
-      emitLogEvent(state.onProgress, {
-        message: "Review output captured.",
-        stderrMessage: null,
-        phase: "finalizing",
-        logTitle: "Review output",
-        logBody: item.review
-      });
+    if (!item.text) return;
+    if (!label) {
+      state.lastAgentMessage = item.text;
+      if (item.phase === "final_answer") {
+        state.finalAnswerSeen = true;
+        scheduleInferredCompletion(state);
+      }
     }
-    return;
-  }
-
-  if (item.type === "reasoning" && lifecycle === "completed") {
-    const nextSections = extractReasoningSections(item.summary);
-    state.reasoningSummary = mergeReasoningSections(state.reasoningSummary, nextSections);
-    if (nextSections.length > 0) {
-      const sourceLabel = labelForThread(state, threadId);
-      emitLogEvent(state.onProgress, {
-        message: sourceLabel
-          ? `Subagent ${sourceLabel} reasoning: ${shorten(nextSections[0], 96)}`
-          : `Reasoning summary captured: ${shorten(nextSections[0], 96)}`,
-        stderrMessage: null,
-        logTitle: sourceLabel ? `Subagent ${sourceLabel} reasoning summary` : "Reasoning summary",
-        logBody: nextSections.map((section) => `- ${section}`).join("\n")
-      });
+    onLog(label ? "Subagent " + label + " message" : "Assistant message", item.text);
+  } else if (item.type === "exitedReviewMode") {
+    state.reviewText = item.review;
+    onLog("Review output", item.review);
+  } else if (item.type === "reasoning") {
+    const sections = extractReasoningSections(item.summary);
+    if (sections.length) {
+      onLog(label ? "Subagent " + label + " reasoning summary" : "Reasoning summary",
+        sections.map(section => "- " + section).join("\n"));
     }
-    return;
-  }
-
-  if (item.type === "fileChange" && lifecycle === "completed") {
+  } else if (item.type === "fileChange") {
     state.fileChanges.push(item);
-    return;
-  }
-
-  if (item.type === "commandExecution" && lifecycle === "completed") {
-    state.commandExecutions.push(item);
   }
 }
 
@@ -509,35 +457,31 @@ function applyTurnNotification(state, message) {
       if ((message.params.threadId ?? null) !== state.threadId) {
         state.activeSubagentTurns.add(message.params.threadId);
       }
-      emitProgress(
-        state.onProgress,
-        `Turn started (${message.params.turn.id}).`,
-        "starting",
-        (message.params.threadId ?? null) === state.threadId
-          ? {
-              threadId: message.params.threadId ?? null,
-              turnId: message.params.turn.id ?? null
-            }
-          : {}
-      );
+      state.callbacks.onProgress({ message: "Turn started (" + message.params.turn.id + ").", phase: "starting" });
       break;
     case "item/started":
-      recordItem(state, message.params.item, "started", message.params.threadId ?? null);
-      {
-        const update = describeStartedItem(state, message.params.item);
-        emitProgress(state.onProgress, update?.message, update?.phase ?? null);
-      }
+    case "item/completed": {
+      const { item, threadId } = message.params;
+      const started = message.method === "item/started";
+      recordItem(state, item, started ? "started" : "completed", threadId);
+      const update = started ? describeStartedItem(state, item) : describeCompletedItem(state, item);
+      if (update) state.callbacks.onProgress(update);
       break;
-    case "item/completed":
-      recordItem(state, message.params.item, "completed", message.params.threadId ?? null);
-      {
-        const update = describeCompletedItem(state, message.params.item);
-        emitProgress(state.onProgress, update?.message, update?.phase ?? null);
-      }
+    }
+    case "item/autoApprovalReview/completed":
+      recordReview(message.params, state.callbacks);
+      break;
+    case "item/autoApprovalReview/started":
+    case "autoApprovalReview/strictReviewRequired":
+      state.callbacks.onProgress({ message: message.method });
+      break;
+    case "guardianWarning":
+      state.callbacks.onLog(message.method, message.params.message);
       break;
     case "error":
-      state.error = message.params.error;
-      emitProgress(state.onProgress, `Codex error: ${message.params.error.message}`, "failed");
+      state.callbacks.onProgress({
+        message: (message.params.willRetry ? "Codex retrying: " : "Codex error: ") + message.params.error.message
+      });
       break;
     case "turn/completed":
       if ((message.params.threadId ?? null) !== state.threadId) {
@@ -545,11 +489,7 @@ function applyTurnNotification(state, message) {
         scheduleInferredCompletion(state);
         break;
       }
-      emitProgress(
-        state.onProgress,
-        `Turn ${message.params.turn.status === "completed" ? "completed" : message.params.turn.status}.`,
-        "finalizing"
-      );
+      state.callbacks.onProgress({ message: "Turn " + message.params.turn.status + ".", phase: "finalizing" });
       completeTurn(state, message.params.turn);
       break;
     default:
@@ -567,26 +507,19 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     interrupt.catch(state.rejectCompletion);
   }
 
-  client.setNotificationHandler((message) => {
-    callbacks.onLog(message.method, JSON.stringify(message.params));
-    if (!state.turnId) {
-      state.bufferedNotifications.push(message);
-      return;
-    }
-
-    if (message.method === "thread/started" || message.method === "thread/name/updated") {
+  function dispatch(message) {
+    if (message.method === "thread/started" || message.method === "thread/name/updated" ||
+        belongsToTurn(state, message) ||
+        (message.method === "item/autoApprovalReview/completed" && !extractThreadId(message))) {
       applyTurnNotification(state, message);
-      return;
+    } else {
+      previousHandler?.(message);
     }
+  }
 
-    if (!belongsToTurn(state, message)) {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-        return;
-    }
-
-    applyTurnNotification(state, message);
+  client.setNotificationHandler(message => {
+    if (state.turnId) dispatch(message);
+    else state.bufferedNotifications.push(message);
   });
 
   try {
@@ -600,23 +533,20 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
       if (signal.aborted) abort();
       else signal.addEventListener("abort", abort, { once: true });
     }
-    for (const message of state.bufferedNotifications) {
-      if (belongsToTurn(state, message)) {
-        applyTurnNotification(state, message);
-      } else {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-      }
-    }
+    for (const message of state.bufferedNotifications) dispatch(message);
     state.bufferedNotifications.length = 0;
 
     if (response.turn?.status && response.turn.status !== "inProgress") {
       completeTurn(state, response.turn);
     }
 
-    await state.completion;
+    await Promise.race([state.completion, client.exitPromise]);
+    if (!state.completed) throw client.exitError;
     await interrupt;
+    return state;
+  } catch (error) {
+    if (!client.exitResolved) throw error;
+    state.runtimeError = [error?.message, client.stderr].filter(Boolean).join("\n");
     return state;
   } finally {
     signal.removeEventListener("abort", abort);
@@ -625,10 +555,15 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   }
 }
 
-async function withAppServer({ cwd, env }, fn) {
+/**
+ * @param {{cwd: string; env: NodeJS.ProcessEnv}} request
+ * @param {import("../../core/contract").AdapterCallbacks} callbacks
+ * @param {(client: AppServerClient) => Promise<import("../../core/contract").AdapterTaskResult>} fn
+ */
+async function withAppServer({ cwd, env }, callbacks, fn) {
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { env });
+    client = await CodexAppServerClient.connect(cwd, { env, callbacks });
     const result = await fn(client);
     await client.close();
     return result;
@@ -638,21 +573,18 @@ async function withAppServer({ cwd, env }, fn) {
       (client?.transport === "broker" && error?.rpcCode === BROKER_BUSY_RPC_CODE) ||
       (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED"));
 
-    if (client) {
-      await client.close().catch(() => {});
-      client = null;
-    }
+    if (client) await client.close();
 
     if (!shouldRetryDirect) {
       throw error;
     }
 
-    return withDirectAppServer(cwd, env, fn);
+    return withDirectAppServer(cwd, env, fn, callbacks);
   }
 }
 
-async function withDirectAppServer(cwd, env, fn) {
-  const client = await CodexAppServerClient.connect(cwd, { disableBroker: true, env });
+async function withDirectAppServer(cwd, env, fn, callbacks = undefined) {
+  const client = await CodexAppServerClient.connect(cwd, { disableBroker: true, env, callbacks });
   try {
     return await fn(client);
   } finally {
@@ -739,151 +671,27 @@ async function requestExternalAgentSessionImport(client, params) {
   }
 }
 
-async function startThread(client, cwd, options = {}) {
-  const response = await client.request("thread/start", buildThreadParams(cwd, options));
-  const threadId = response.thread.id;
-  options.callbacks.onRemoteSession({ remoteSessionId: threadId, remoteTurnId: null });
-  if (options.threadName) {
-    try {
-      await client.request("thread/name/set", { threadId, name: options.threadName });
-    } catch (err) {
-      // Only suppress "unknown variant/method" errors from older CLI versions
-      // that don't support thread/name/set. Rethrow auth, network, or server errors.
-      const msg = String(err?.message ?? err ?? "");
-      if (!msg.includes("unknown variant") && !msg.includes("unknown method")) {
-        throw err;
-      }
-    }
-  }
-  return response;
-}
-
 const BUILTIN_PROVIDER_LABELS = new Map([
   ["openai", "OpenAI"],
   ["ollama", "Ollama"],
   ["lmstudio", "LM Studio"]
 ]);
 
-function normalizeProviderId(value) {
-  const providerId = typeof value === "string" ? value.trim() : "";
-  return providerId || null;
-}
-
-function formatProviderLabel(providerId, providerConfig = null) {
-  const configuredName = typeof providerConfig?.name === "string" ? providerConfig.name.trim() : "";
-  if (configuredName) {
-    return configuredName;
-  }
-  if (!providerId) {
-    return "The active provider";
-  }
-  return BUILTIN_PROVIDER_LABELS.get(providerId) ?? providerId;
-}
-
-function buildAuthStatus(fields = {}) {
-  return {
-    available: true,
-    loggedIn: false,
-    detail: "not authenticated",
-    source: "unknown",
-    authMethod: null,
-    verified: null,
-    requiresOpenaiAuth: null,
-    provider: null,
-    ...fields
-  };
-}
-
-function resolveProviderConfig(configResponse) {
-  const config = configResponse?.config;
-  if (!config || typeof config !== "object") {
-    return {
-      providerId: null,
-      providerConfig: null
-    };
-  }
-
-  const providerId = normalizeProviderId(config.model_provider);
-  const providers =
-    config.model_providers && typeof config.model_providers === "object" && !Array.isArray(config.model_providers)
-      ? config.model_providers
-      : null;
-  const providerConfig =
-    providerId && providers?.[providerId] && typeof providers[providerId] === "object" ? providers[providerId] : null;
-
-  return {
-    providerId,
-    providerConfig
-  };
-}
-
-function buildAppServerAuthStatus(accountResponse, configResponse) {
-  const account = accountResponse?.account ?? null;
-  const requiresOpenaiAuth =
-    typeof accountResponse?.requiresOpenaiAuth === "boolean" ? accountResponse.requiresOpenaiAuth : null;
-  const { providerId, providerConfig } = resolveProviderConfig(configResponse);
-  const providerLabel = formatProviderLabel(providerId, providerConfig);
-
+function authStatus({ account, requiresOpenaiAuth }, config) {
+  const provider = config.model_provider?.trim() || null;
   if (account?.type === "chatgpt") {
-    const email = typeof account.email === "string" && account.email.trim() ? account.email.trim() : null;
-    return buildAuthStatus({
-      loggedIn: true,
-      detail: email ? `ChatGPT login active for ${email}` : "ChatGPT login active",
-      source: "app-server",
-      authMethod: "chatgpt",
-      verified: true,
-      requiresOpenaiAuth,
-      provider: providerId
-    });
+    const email = account.email?.trim();
+    return { authenticated: true, provider, detail: email ? "ChatGPT login active for " + email : "ChatGPT login active" };
   }
-
   if (account?.type === "apiKey") {
-    return buildAuthStatus({
-      loggedIn: true,
-      detail: "API key configured (unverified)",
-      source: "app-server",
-      authMethod: "apiKey",
-      verified: false,
-      requiresOpenaiAuth,
-      provider: providerId
-    });
+    return { authenticated: true, provider, detail: "API key configured (unverified)" };
   }
-
+  const label = config.model_providers?.[provider]?.name?.trim() ||
+    BUILTIN_PROVIDER_LABELS.get(provider) || provider || "The active provider";
   if (requiresOpenaiAuth === false) {
-    return buildAuthStatus({
-      loggedIn: true,
-      detail: `${providerLabel} is configured and does not require OpenAI authentication`,
-      source: "app-server",
-      requiresOpenaiAuth,
-      provider: providerId
-    });
+    return { authenticated: true, provider, detail: label + " is configured and does not require OpenAI authentication" };
   }
-
-  return buildAuthStatus({
-    loggedIn: false,
-    detail: `${providerLabel} requires OpenAI authentication`,
-    source: "app-server",
-    requiresOpenaiAuth,
-    provider: providerId
-  });
-}
-
-async function getCodexAuthStatusFromClient(client, cwd) {
-  try {
-    const accountResponse = await client.request("account/read", { refreshToken: false });
-    const configResponse = await client.request("config/read", {
-      includeLayers: false,
-      cwd
-    });
-
-    return buildAppServerAuthStatus(accountResponse, configResponse);
-  } catch (error) {
-    return buildAuthStatus({
-      loggedIn: false,
-      detail: error instanceof Error ? error.message : String(error),
-      source: "app-server"
-    });
-  }
+  return { authenticated: false, provider, detail: label + " requires OpenAI authentication. Run codex login." };
 }
 
 function externalEnv() {
@@ -903,8 +711,15 @@ async function checkAvailability(cwd) {
 async function checkAuth(cwd) {
   const client = await CodexAppServerClient.connect(cwd, { env: externalEnv(), reuseExistingBroker: true });
   try {
-    const auth = await getCodexAuthStatusFromClient(client, cwd);
-    return { authenticated: auth.loggedIn, provider: auth.provider, detail: auth.detail };
+    const account = await client.request("account/read", { refreshToken: false });
+    const response = await client.request("config/read", { includeLayers: true, cwd });
+    const keys = ["model", "model_reasoning_effort", "approval_policy", "sandbox_mode", "approvals_reviewer"];
+    const config = Object.fromEntries(keys.map(key => [key, {
+      value: response.config[key] ?? null, source: response.origins?.[key]?.name
+    }]));
+    return { ...authStatus(account, response.config), config };
+  } catch (error) {
+    return { authenticated: false, detail: error instanceof Error ? error.message : String(error) };
   } finally {
     await client.close();
   }
@@ -951,6 +766,32 @@ async function importHostSession({ cwd, sourcePath }) {
   });
 }
 
+/** @returns {import("../../core/contract").FailureKind} */
+function failureKind(info) {
+  const code = typeof info === "string" ? info : Object.keys(info ?? {})[0];
+  if (code?.endsWith("SpendLimitExceeded")) return "usage_limit";
+  switch (code) {
+    case "usageLimitExceeded":
+    case "sessionBudgetExceeded": return "usage_limit";
+    case "rateLimitExceeded": return "rate_limit";
+    case "serverOverloaded":
+    case "internalServerError": return "server_error";
+    case "unauthorized": return "unauthorized";
+    case "modelNotFound": return "model_not_found";
+    case "contextWindowExceeded": return "context_window";
+    case "tooManyDenials": return "too_many_denials";
+    case "cyberPolicy":
+    case "bioPolicy":
+    case "misalignmentPolicyViolation":
+    case "inferenceHookDenied": return "policy_blocked";
+    case "httpConnectionFailed":
+    case "responseStreamConnectionFailed":
+    case "responseStreamDisconnected":
+    case "responseTooManyFailedAttempts": return "connection";
+    default: return "other";
+  }
+}
+
 /** @returns {ReviewTarget} */
 function reviewTarget({ target, focusText }) {
   const branch = target.scope === "branch";
@@ -967,48 +808,44 @@ function reviewTarget({ target, focusText }) {
  * @returns {Promise<import("../../core/contract").AdapterTaskResult>}
  */
 async function run(request, callbacks) {
-  const { cwd, mode, model, signal } = request;
+  const { model, signal } = request;
   const review = "target" in request;
-  const sandbox = mode === "readonly" ? "read-only" : "workspace-write";
-  const onProgress = update => {
-    if (typeof update === "string") callbacks.onProgress({ message: update });
-    else if (update.logTitle) callbacks.onLog(update.logTitle, update.logBody);
-    else callbacks.onProgress({ message: update.message, phase: update.phase });
-  };
-
-  return withAppServer(request, async client => {
+  return withAppServer(request, callbacks, async client => {
     signal.throwIfAborted();
-    let threadId;
-    if (!review && request.resumeRemoteSessionId) {
-      const params = buildResumeParams(request.resumeRemoteSessionId, cwd, { model, sandbox });
-      const response = await client.request("thread/resume", params);
-      threadId = response.thread.id;
-      callbacks.onRemoteSession({ remoteSessionId: threadId, remoteTurnId: null });
-    } else {
-      const response = await startThread(client, cwd, {
-        model, sandbox, ephemeral: review, callbacks, threadName: review ? null : buildTaskThreadName(request.prompt)
-      });
-      threadId = response.thread.id;
+    const { thread, sandboxPolicy, notes } = await delegationSettings(client, request);
+    signal.throwIfAborted();
+    const resume = !review && request.resumeRemoteSessionId;
+    const response = resume
+      ? await client.request("thread/resume", { ...thread, threadId: resume })
+      : await client.request("thread/start", { ...thread, serviceName: "oz", ephemeral: review });
+    const threadId = response.thread.id;
+    callbacks.onRemoteSession({ remoteSessionId: threadId, remoteTurnId: null });
+    if (!review && !resume) {
+      await client.request("thread/name/set", { threadId, name: buildTaskThreadName(request.prompt) });
     }
     const state = await captureTurn(client, threadId, () => review
       ? client.request("review/start", { threadId, delivery: "inline", target: reviewTarget(request) })
       : client.request("turn/start", {
-          threadId, input: buildTurnInput(request.prompt), model, effort: request.effort, outputSchema: request.outputSchema
+          threadId, input: buildTurnInput(request.prompt), model, effort: request.effort, sandboxPolicy, outputSchema: request.outputSchema
         }), {
-      callbacks, signal, onProgress,
+      callbacks, signal,
       onResponse(response, state) {
         if (response.reviewThreadId) state.threadIds.add(response.reviewThreadId);
       }
     });
     if (client.stderr) callbacks.onLog("stderr", client.stderr);
-    const status = signal.aborted ? "cancelled" : state.finalTurn.status === "completed" ? "completed" : "failed";
+    const error = state.finalTurn?.error;
+    const status = signal.aborted ? "cancelled" : state.finalTurn?.status === "completed" ? "completed" : "failed";
+    const failed = status === "failed";
+    const info = error?.codexErrorInfo;
+    const detail = [error?.message, error?.additionalDetails, info != null && JSON.stringify(info)].filter(Boolean).join("\n");
     return {
       status, remoteSessionId: threadId, remoteTurnId: state.turnId, ephemeral: review,
       finalMessage: review ? state.reviewText : state.lastAgentMessage,
       touchedFiles: collectTouchedFiles(state.fileChanges),
-      failureKind: status === "failed" ? "other" : null,
-      errorMessage: status === "failed" ? state.finalTurn.error?.message ?? state.error?.message ?? client.stderr : null,
-      notes: []
+      failureKind: failed ? (state.runtimeError ? "runtime_exited" : failureKind(info)) : null,
+      errorMessage: failed ? state.runtimeError || detail || client.stderr : null,
+      notes
     };
   });
 }

@@ -49,7 +49,7 @@ export function settings(options, config, previous, cwd, review) {
   }
   return {
     mode, model,
-    network: network ?? previous?.network ?? (mode === "native" ? "native" : "on"),
+    network: network ?? (options.mode ? undefined : previous?.network) ?? (mode === "native" ? "native" : "on"),
     addDirs: options["add-dir"]?.map(dir => path.resolve(cwd, dir)) ?? previous?.addDirs ?? [],
     effort: options.effort ?? defaults.effort ?? null
   };

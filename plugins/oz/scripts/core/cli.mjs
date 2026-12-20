@@ -8,7 +8,7 @@ import { collectReviewContext, resolveReviewTarget } from "../lib/git.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "../lib/prompts.mjs";
 import { resolveWorkspaceRoot } from "../lib/workspace.mjs";
 import { configFor, settings } from "./config.mjs";
-import { active, inScope, JOB_ID, listJobs, readJob } from "./store.mjs";
+import { active, eventsFile, inScope, JOB_ID, listJobs, readJob } from "./store.mjs";
 import { background, cancel, checkOrphan, newJob, runJob } from "./jobs.mjs";
 import { describe, render, sessionLine, sessionRow, statusLine, summary } from "./render.mjs";
 
@@ -18,7 +18,7 @@ const usage = `oz run --target <name> [--resume <job-id|uuid> | --resume-last | 
 oz review --target <name> [--adversarial] [--scope auto|working-tree|branch] [--base <ref>] [focus]
   Run and review options: --mode <mode> --network on|off --model <id> --effort <level> --background
 oz sessions [--target <name>] [--limit <n>] [--all]
-oz status [job-id] [--all] [--wait] [--timeout-ms <ms>]
+oz status [job-id] [--all] [--limit <n>] [--wait] [--timeout-ms <ms>]
 oz result [job-id] [--verbose]
 oz cancel [job-id]
 oz setup [--target <name>]
@@ -30,7 +30,7 @@ const commands = {
   run: { values: [...delegation, "resume", "prompt-file"], flags: ["resume-last", "fresh", "background"] },
   review: { values: [...delegation, "base", "scope"], flags: ["adversarial", "background"] },
   sessions: { values: ["target", "limit"], flags: ["all"] },
-  status: { values: ["timeout-ms"], flags: ["all", "wait"] },
+  status: { values: ["timeout-ms", "limit"], flags: ["all", "wait"] },
   result: { flags: ["verbose"] },
   cancel: {},
   setup: { values: ["target"] },
@@ -86,12 +86,15 @@ function reviewInput(adapter, options, cwd, focusText) {
 
 function output(job, verbose = false) {
   const { pendingQuestions, touchedFiles } = job;
-  const denials = verbose ? job.denials : job.denials.map(({ raw, ...fields }) => fields);
-  const data = { ...describe(job), denials, pendingQuestions, touchedFiles, finalMessage: job.output?.finalMessage, log: undefined };
+  const denials = job.denials.map(({ raw, ...fields }) => fields);
+  const data = { ...describe(job), denials, pendingQuestions, touchedFiles, finalMessage: job.output?.finalMessage,
+    notes: job.output?.notes };
   let text = job.output?.rendered ?? render(job);
   if (verbose) {
-    data.log = fs.readFileSync(job.logFile, "utf8");
-    text += "\n\n## Log\n" + data.log;
+    const log = fs.readFileSync(job.logFile, "utf8");
+    const events = eventsFile(job.logFile);
+    Object.assign(data, { log, eventsFile: events });
+    text += "\n\n## Log\nEvents: " + events + "\n" + log;
   }
   return { data, text, exitCode: job.status === "failed" ? 1 : 0 };
 }
@@ -169,7 +172,13 @@ export async function main([command, ...args], registry) {
     }));
     return {
       data,
-      text: data.map(row => [row.target, row.detail, row.auth?.detail].filter(Boolean).join(" | ")).join("\n"),
+      text: data.map(row => [
+        [row.target, row.detail, row.auth?.detail].filter(Boolean).join(" | "),
+        ...Object.entries(row.auth?.config ?? {}).map(([key, setting]) => {
+          const source = setting.source ? " from " + JSON.stringify(setting.source) : "";
+          return "- " + key + " = " + JSON.stringify(setting.value) + source;
+        })
+      ].join("\n")).join("\n"),
       exitCode: data.every(row => row.auth?.authenticated) ? 0 : 1
     };
   }
@@ -189,7 +198,8 @@ export async function main([command, ...args], registry) {
     const jobs = listJobs().filter(job => (options.all || scope(job)) && (!target || job.target === target));
     if (command === "sessions" || command === "status") {
       const rows = jobs.map(checkOrphan);
-      const visible = command === "sessions" ? rows.slice(0, Number(options.limit ?? 10)) : rows;
+      if (command === "status") rows.sort((a, b) => Number(active(b)) - Number(active(a)));
+      const visible = rows.slice(0, Number(options.limit ?? 10));
       return {
         data: visible.map(command === "sessions" ? sessionRow : describe),
         text: visible.map(command === "sessions" ? sessionLine : statusLine).join("\n")
@@ -210,5 +220,10 @@ export async function main([command, ...args], registry) {
       job = checkOrphan(readJob(id));
     }
   }
-  return output(job, options.verbose);
+  const result = output(job, options.verbose);
+  if (options.wait && active(job)) {
+    Object.assign(result.data, { waitTimedOut: true });
+    result.text += "\n- Wait timed out.";
+  }
+  return result;
 }

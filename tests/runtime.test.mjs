@@ -1,6 +1,7 @@
 // Modified for oz.
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -42,12 +43,14 @@ test.afterEach(async () => {
   }
 });
 
-function fixture(behavior) {
+function fixture(behavior, { direct = false } = {}) {
   const cwd = makeTempDir();
   const bin = makeTempDir();
   installFakeCodex(bin, behavior);
   const env = buildEnv(bin);
-  const cli = (...args) => run(process.execPath, [SCRIPT, ...args], { cwd, env });
+  // A missing broker endpoint exercises the existing direct transport fallback.
+  if (direct) env.CODEX_COMPANION_APP_SERVER_ENDPOINT = "unix:" + path.join(bin, "missing.sock");
+  const cli = (...args) => run(process.execPath, [SCRIPT, ...args], { cwd, env, timeout: 10000 });
   function json(...args) {
     const result = cli(...args, "--json");
     assert.equal(result.status, 0, result.stderr + result.stdout);
@@ -82,11 +85,11 @@ test("depth_limit refuses background work before launching a worker or an agent"
   assert.equal(fs.existsSync(path.join(env.PATH.split(path.delimiter)[0], "fake-codex-state.json")), false);
 });
 
-for (const [behavior, detail] of [
-  ["review-ok", /ChatGPT login active/],
-  ["api-key-account-only", /API key configured/],
-  ["provider-no-auth", /Ollama/],
-  ["env-key-provider", /OpenAI custom/]
+for (const [behavior, provider, detail] of [
+  ["review-ok", "openai", /ChatGPT login active/],
+  ["api-key-account-only", "openai", /API key configured \(unverified\)/],
+  ["provider-no-auth", "ollama", /Ollama is configured and does not require OpenAI authentication/],
+  ["env-key-provider", "openai-custom", /OpenAI custom is configured and does not require OpenAI authentication/]
 ]) {
   test(`setup reports provider and auth via app-server (${behavior})`, () => {
     const { json } = fixture(behavior);
@@ -94,6 +97,7 @@ for (const [behavior, detail] of [
     assert.equal(report.available, true);
     assert.equal(report.version, "codex-cli test");
     assert.equal(report.auth.authenticated, true);
+    assert.equal(report.auth.provider, provider);
     assert.match(report.auth.detail, detail);
   });
 }
@@ -104,6 +108,12 @@ test("setup checks the selected CLI without npm", () => {
   fs.symlinkSync(process.execPath, path.join(bin, "node"));
   env.PATH = bin;
   assert.equal(json("setup", "--target", "codex")[0].auth.authenticated, true);
+});
+
+test("setup reports how to authenticate when the provider requires login", () => {
+  const result = fixture("logged-out").cli("setup");
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /codex login/);
 });
 
 test("setup surfaces config read failures", () => {
@@ -337,6 +347,56 @@ test("result keeps reasoning and full messages in verbose log only", () => {
   assert.equal(json("result").finalMessage, job.finalMessage);
   assert.match(cli("result", job.jobId, "--verbose").stdout, /Inspected the prompt/);
   assert.match(fs.readFileSync(job.logFile, "utf8"), /Assistant message/);
+  const verbose = json("result", job.jobId, "--verbose");
+  assert.equal(verbose.eventsFile, job.logFile.replace(/\.log$/, ".events.ndjson"));
+  assert.ok(cli("result", job.jobId, "--verbose").stdout.includes(verbose.eventsFile));
+  assert.doesNotMatch(verbose.log, /item\/completed|turn\/completed/);
+  const events = fs.readFileSync(verbose.eventsFile, "utf8").trim().split("\n").map(JSON.parse);
+  assert.ok(events.some(event => event.method === "item/completed" && event.params.item.type === "reasoning"));
+  assert.equal(events.at(-1).method, "turn/completed");
+});
+
+for (const [behavior, description] of [
+  ["with-subagent", "waits for the main answer after a subagent finishes"],
+  ["with-late-subagent-message", "keeps the main answer when a subagent speaks last"],
+  ["with-subagent-no-main-turn-completed", "infers completion after the subagent drains"]
+]) {
+  test("direct capture " + description, () => {
+    const { json } = fixture(behavior, { direct: true });
+    const job = json(...task, "check");
+    assert.equal(job.finalMessage, "Handled the requested task.\nTask prompt accepted.");
+    const log = fs.readFileSync(job.logFile, "utf8");
+    assert.match(log, /Starting subagent design-challenger via collaboration tool: wait/);
+    assert.match(log, /Subagent design-challenger reasoning summary\n- Questioned the retry strategy/);
+    assert.match(log, /Subagent design-challenger message\nThe design assumes retries/);
+    assert.equal(log.includes("Turn completion inferred"), behavior === "with-subagent-no-main-turn-completed");
+  });
+}
+
+test("long OZ_HOME keeps broker metadata at home and the socket under tmpdir", () => {
+  process.env.OZ_HOME = path.join(process.env.OZ_HOME, "x".repeat(120));
+  const { json } = fixture();
+  json(...task, "check");
+  const dir = path.join(process.env.OZ_HOME, "brokers");
+  const [name] = fs.readdirSync(dir);
+  const record = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+  assert.equal(path.dirname(record.sessionDir), os.tmpdir());
+  if (process.platform !== "win32") assert.equal(record.endpoint, "unix:" + path.join(record.sessionDir, "broker.sock"));
+});
+
+test("broker starts lazily and is reused across review, adversarial review, run and setup", () => {
+  const { cwd, json, state } = fixture();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "change"), "test");
+  json("sessions");
+  json("status");
+  assert.equal(fs.existsSync(path.join(process.env.OZ_HOME, "brokers")), false);
+  json(...review);
+  assert.equal(state().appServerStarts, 1);
+  json(...review, "--adversarial");
+  json(...task, "check");
+  json("setup");
+  assert.equal(state().appServerStarts, 1);
 });
 
 for (const behavior of ["with-subagent", "with-late-subagent-message", "with-subagent-no-main-turn-completed"]) {
@@ -366,10 +426,21 @@ test("background hand-off persists the request and status waits for completion",
   const job = json(...task, "--background", "keep this prompt");
   assert.equal(job.status, "queued");
   assert.equal(readJob(job.jobId).request.prompt, "keep this prompt");
-  assert.ok(["queued", "running"].includes(json("status", job.jobId, "--wait", "--timeout-ms", "1").status));
+
   const final = json("status", job.jobId, "--wait", "--timeout-ms", "5000");
   assert.equal(final.status, "completed");
   assert.match(final.finalMessage, /Handled/);
+});
+
+test("status --wait times out while the job keeps running", async () => {
+  const { json } = fixture("interruptible-slow-task");
+  const job = json(...task, "--background", "wait");
+  await waitFor(() => readJob(job.jobId).remoteTurnId);
+  const result = json("status", job.jobId, "--wait", "--timeout-ms", "30");
+  assert.equal(result.jobId, job.jobId);
+  assert.equal(result.status, "running");
+  assert.equal(result.waitTimedOut, true);
+  assert.equal(json("cancel", job.jobId).status, "cancelled");
 });
 
 test("background review is tracked through completion", () => {
@@ -478,4 +549,358 @@ test("a worker which exits before loading the CLI is orphaned", async () => {
   const { jobId } = json(...task, "--background", "original");
   await waitFor(() => json("sessions")[0]?.failureKind === "orphaned");
   assert.equal(readJob(jobId).status, "failed");
+});
+
+const direct = scenario => fixture(scenario, { direct: true });
+const depthKey = "shell_environment_policy.set.OZ_DEPTH";
+const rootsKey = "sandbox_workspace_write.writable_roots";
+const networkKey = "sandbox_workspace_write.network_access";
+
+test("default auto requests workspace write, automatic review, network and native model defaults", () => {
+  const { json, state } = direct();
+  json(...task, "hello");
+  const { clientInfo, lastThreadStart: thread, lastTurnStart: turn } = state();
+  assert.equal(clientInfo.name, "oz");
+  assert.equal(clientInfo.title, "oz");
+  assert.equal(thread.serviceName, "oz");
+  assert.equal(thread.sandbox, "workspace-write");
+  assert.equal(thread.approvalPolicy, "on-request");
+  assert.equal(thread.approvalsReviewer, "auto_review");
+  assert.equal(thread.model, null);
+  assert.equal(turn.model, null);
+  assert.equal(turn.effort, null);
+  assert.deepEqual(turn.sandboxPolicy, {
+    type: "workspaceWrite", networkAccess: true, writableRoots: [],
+    excludeTmpdirEnvVar: false, excludeSlashTmp: false
+  });
+});
+
+test("auto merges configured writable roots for the requested cwd even with no extra directories", () => {
+  const work = makeTempDir();
+  const configured = makeTempDir();
+  const { json, state } = direct({ config: { sandbox_workspace_write: { writable_roots: [configured] } } });
+  const job = json(...task, "--cwd", work, "test");
+  assert.equal(state().lastConfigRead.cwd, work);
+  assert.deepEqual(state().lastTurnStart.sandboxPolicy.writableRoots, [configured]);
+  json(...task, "--resume", job.jobId, "--network", "off", "--add-dir", configured, "--add-dir", "extra", "go");
+  const { lastTurnStart: turn, lastThreadResume: thread } = state();
+  assert.equal(thread.sandbox, "workspace-write");
+  assert.deepEqual(turn.sandboxPolicy.writableRoots, [configured, path.join(work, "extra")]);
+  assert.equal(turn.sandboxPolicy.networkAccess, false);
+});
+
+test("readonly resume keeps worktree cwd and permissions and passes depth per thread", () => {
+  const { cwd, json, env, state } = direct();
+  initGitRepo(cwd);
+  const worktree = makeTempDir();
+  assert.equal(run("git", ["commit", "--allow-empty", "-m", "initial"], { cwd }).status, 0);
+  assert.equal(run("git", ["worktree", "add", "--detach", worktree], { cwd }).status, 0);
+  const job = json(...task, "--cwd", worktree, "--mode", "readonly", "--add-dir", cwd,
+    "--model", "model-future", "--effort", "super-high", "exact");
+  assert.match(job.notes[0], /--add-dir/);
+  assert.deepEqual(json("result", job.jobId).notes, job.notes);
+  const first = state();
+  env.OZ_DEPTH = "1";
+  json(...task, "--resume", job.jobId, "follow up");
+  const resumed = state();
+  for (const [thread, turn, depth] of [
+    [first.lastThreadStart, first.lastTurnStart, "1"], [resumed.lastThreadResume, resumed.lastTurnStart, "2"]
+  ]) {
+    assert.equal(thread.cwd, worktree);
+    assert.equal(thread.model, "model-future");
+    assert.equal(thread.sandbox, "read-only");
+    assert.equal(thread.approvalPolicy, "on-request");
+    assert.equal(thread.approvalsReviewer, "auto_review");
+    assert.deepEqual(thread.config, { [depthKey]: depth });
+    assert.deepEqual(turn.sandboxPolicy, { type: "readOnly", networkAccess: true });
+    assert.equal(turn.model, "model-future");
+    assert.equal(turn.effort, "super-high");
+  }
+  assert.equal(first.lastTurnStart.prompt, "exact");
+  assert.equal(resumed.lastThreadResume.threadId, job.remoteSessionId);
+  json(...task, "--resume", job.jobId, "--network", "off", "next");
+  assert.deepEqual(state().lastTurnStart.sandboxPolicy, { type: "readOnly", networkAccess: false });
+});
+
+test("native start and resume keep null fields and apply overrides only in thread config", () => {
+  const root = makeTempDir();
+  const { json, cwd, state } = direct({ config: { sandbox_workspace_write: { writable_roots: [root] } } });
+  const first = json(...task, "--mode", "native", "start");
+  assert.deepEqual(first.notes, []);
+  const start = state();
+  assert.deepEqual(start.lastThreadStart.config, { [depthKey]: "1" });
+  const next = json(...task, "--resume", first.jobId, "--network", "off", "--add-dir", "sub", "go");
+  assert.match(next.notes[0], /only if.*workspace-write/);
+  const resumed = state();
+  assert.deepEqual(resumed.lastThreadResume.config, {
+    [depthKey]: "1", [networkKey]: false, [rootsKey]: [root, path.join(cwd, "sub")]
+  });
+  for (const [thread, turn] of [
+    [start.lastThreadStart, start.lastTurnStart], [resumed.lastThreadResume, resumed.lastTurnStart]
+  ]) {
+    for (const key of ["sandbox", "approvalPolicy", "approvalsReviewer", "model"]) assert.equal(thread[key], null);
+    for (const key of ["sandboxPolicy", "model", "effort"]) assert.equal(turn[key], null);
+  }
+});
+
+test("full mode notes the ineffective network toggle and a switch to native clears it", () => {
+  const { json, state } = direct();
+  const first = json(...task, "--mode", "full", "--network", "off", "ok");
+  assert.match(first.notes[0], /--network/);
+  const { lastThreadStart: thread, lastTurnStart: turn } = state();
+  assert.equal(thread.sandbox, "danger-full-access");
+  assert.equal(thread.approvalPolicy, "never");
+  assert.equal(thread.approvalsReviewer, null);
+  assert.deepEqual(turn.sandboxPolicy, { type: "dangerFullAccess" });
+  json(...task, "--resume", first.jobId, "--mode", "native", "next");
+  assert.deepEqual(state().lastThreadResume.config, { [depthKey]: "1" });
+});
+
+test("native review is ephemeral and names its scope, verbatim focus and network limitation", () => {
+  const { json, state, cwd } = direct();
+  initGitRepo(cwd);
+  const focus = "  check the boundary\nline two  ";
+  for (const mode of ["readonly", "native"]) {
+    const result = json(...review, "--base", "main", "--mode", mode, "--network", "on", "--effort", "future", focus);
+    const { lastThreadStart: thread, lastReviewStart: request } = state();
+    assert.equal(thread.ephemeral, true);
+    assert.equal(thread.sandbox, mode === "native" ? null : "read-only");
+    assert.equal(thread.config.model_reasoning_effort, "future");
+    assert.equal(networkKey in thread.config, false);
+    assert.equal("sandboxPolicy" in request, false);
+    assert.deepEqual(request.target, { type: "custom", instructions: "Review changes against main.\n" + focus });
+    assert.equal(result.resumeCommand, null);
+    assert.match(result.notes[0], /--network/);
+  }
+});
+
+test("setup reports effective settings and their config layers without guessing absent origins", () => {
+  const config = {
+    model: "future-model", model_reasoning_effort: "future-effort", approval_policy: "on-request",
+    sandbox_mode: "workspace-write", approvals_reviewer: "auto_review"
+  };
+  const source = { type: "user", file: "/home/test/.codex/config.toml", profile: null };
+  const { cli, json, state, cwd } = fixture({ config, origins: { model: { name: source, version: "v1" } } });
+  const [report] = json("setup");
+  assert.deepEqual(state().lastConfigRead, { cwd, includeLayers: true });
+  for (const [key, value] of Object.entries(config)) assert.equal(report.auth.config[key].value, value);
+  assert.deepEqual(report.auth.config.model.source, source);
+  assert.equal(report.auth.config.sandbox_mode.source, undefined);
+  const output = cli("setup").stdout;
+  assert.match(output, /future-model.*config\.toml/);
+  assert.match(output, /approvals_reviewer.*auto_review/);
+});
+
+test("direct server requests receive method-specific replies and leave attributed denials", () => {
+  const requests = [
+    { method: "item/commandExecution/requestApproval", params: { itemId: "cmd", command: "build project" } },
+    { method: "item/fileChange/requestApproval", params: { itemId: "patch", grantRoot: "/workspace" } },
+    { method: "item/permissions/requestApproval", params: { itemId: "perm", permissions: { network: { enabled: true } } } },
+    { method: "mcpServer/elicitation/request", params: { mode: "form", serverName: "tools", message: "Pick a color" } },
+    { method: "applyPatchApproval", params: { conversationId: "thr_1", fileChanges: { "sample.txt": {} } } },
+    { method: "execCommandApproval", params: { conversationId: "thr_1", command: ["get", "info"] } },
+    { method: "item/tool/call", params: { tool: "read_document" } },
+    { method: "account/chatgptAuthTokens/refresh", params: { reason: "unauthorized" } },
+    { method: "attestation/generate", params: {} },
+    { method: "future/method", params: { reason: "new" } }
+  ];
+  const { json, state } = direct({ requests });
+  const result = json(...task, "try");
+  const { replies, serverRequests } = state();
+  const job = readJob(result.jobId);
+  assert.equal(replies.length, requests.length);
+  assert.equal(result.denials.length, requests.length);
+  assert.equal(result.status, "completed");
+  for (const [i, request] of serverRequests.entries()) {
+    const denial = job.denials[i];
+    assert.equal(denial.status, "unhandled_request");
+    assert.equal(denial.source, request.method);
+    assert.deepEqual(denial.raw, request.params);
+    assert.ok(denial.action.includes(request.method));
+    assert.match(denial.rationale, /Automatic approval.*interactive confirmation.*declined/);
+    assert.ok(job.output.rendered.includes(denial.rationale));
+    assert.equal(replies[i].id, request.id);
+  }
+  assert.match(job.denials[0].action, /build project/);
+  assert.match(job.denials[4].action, /sample.txt/);
+  assert.match(job.denials[5].action, /get info/);
+  assert.deepEqual(replies[0].result, { decision: "decline" });
+  assert.deepEqual(replies[1].result, { decision: "decline" });
+  assert.deepEqual(replies[2].result, { permissions: {}, scope: "turn" });
+  assert.deepEqual(replies[3].result, { action: "decline", content: null, _meta: null });
+  for (const reply of replies.slice(4, 6)) {
+    assert.deepEqual(reply.result, { decision: { denied: { rejection: job.denials[0].rationale } } });
+  }
+  for (const reply of replies.slice(6)) {
+    assert.equal(reply.error.code, -32601);
+    assert.equal(reply.result, undefined);
+  }
+});
+
+test("direct sync questions are answered per id for both blocking values and preserved with options", () => {
+  const questions = [
+    { id: "color", header: "Color", question: "Which color?", options: [{ label: "Red", description: "Warm" }] },
+    { id: "other", header: "Notes", question: "Any notes?", options: null }
+  ];
+  const requests = [true, false].map(isBlocking => ({
+    method: "item/tool/requestUserInput", params: { itemId: "input", isBlocking, questions }
+  }));
+  const { json, state } = direct({ requests });
+  const result = json(...task, "ask");
+  assert.equal(state().capabilities.experimentalApi, false);
+  assert.deepEqual(result.denials, []);
+  assert.equal(result.pendingQuestions.length, 4);
+  const answer = { answers: ["The delegating agent cannot answer synchronously. The question has been passed on and will be answered after this turn."] };
+  for (const [i, reply] of state().replies.entries()) {
+    assert.deepEqual(reply.result, { answers: { color: answer, other: answer } });
+    for (const [j, question] of questions.entries()) {
+      const { timestamp, ...saved } = result.pendingQuestions[i * 2 + j];
+      assert.ok(timestamp);
+      assert.deepEqual(saved, { ...question, delivery: "sync", isBlocking: i === 0 });
+    }
+  }
+  const output = readJob(result.jobId).output.rendered;
+  assert.match(output, /Which color\?/);
+  assert.match(output, /Red — Warm/);
+  assert.match(output, /Any notes\?/);
+});
+
+test("direct async agentMessage questions appear once each alongside the main answer", () => {
+  const item = {
+    type: "agentMessage", id: "notice", delivery: "async", text: "Proceeding with defaults",
+    questions: [{ title: "Destination?", options: ["Here", "There"] }, { title: "Other details?", options: null }]
+  };
+  const { json, cli } = direct({ events: ["item/started", "item/completed"].map(method => ({ method, params: { item } })) });
+  const job = json(...task, "ask");
+  const result = json("result", job.jobId);
+  assert.match(result.finalMessage, /Handled the requested task/);
+  assert.equal(result.pendingQuestions.length, 2);
+  assert.equal(result.pendingQuestions[0].delivery, "async");
+  assert.equal(result.pendingQuestions[0].question, "Destination?");
+  assert.deepEqual(result.pendingQuestions[0].options, [
+    { label: "Here", description: null }, { label: "There", description: null }
+  ]);
+  assert.equal(result.pendingQuestions[1].options, null);
+  assert.match(cli("result", job.jobId).stdout, /Destination\?[\s\S]*There[\s\S]*Other details\?/);
+});
+
+test("direct auto-review preserves denied, timedOut and aborted events and logs warnings only", () => {
+  const method = "item/autoApprovalReview/completed";
+  const denial = {
+    reviewId: "review-A", action: { type: "command", command: "sample --test", cwd: "/cwd" },
+    decisionSource: "agent", review: { status: "denied", riskLevel: "high", userAuthorization: "low", rationale: "Specific denial." }
+  };
+  const events = [
+    { method: "item/autoApprovalReview/started", params: { reviewId: "review-A" } },
+    { method: "autoApprovalReview/strictReviewRequired", params: {} },
+    { method: "guardianWarning", params: { message: "Review warning" } },
+    { method, params: denial },
+    { method, params: { review: { status: "timedOut" }, action: { type: "networkAccess", target: "example.org" } } },
+    { method, params: { review: { status: "aborted" } } },
+    { method, params: { review: { status: "approved" } } },
+    { method, params: { newField: "unexpected shape" } }
+  ];
+  const { json } = direct({ events });
+  const result = json(...task, "try");
+  assert.equal(result.status, "completed");
+  assert.deepEqual(result.denials.map(d => d.status), ["denied", "timedOut", "aborted"]);
+  const job = readJob(result.jobId);
+  const [first, second, third] = job.denials;
+  assert.equal(first.reviewId, denial.reviewId);
+  assert.equal(first.action, "sample --test");
+  assert.equal(first.source, "agent");
+  assert.equal(first.riskLevel, "high");
+  assert.equal(first.userAuthorization, "low");
+  assert.equal(first.rationale, "Specific denial.");
+  assert.deepEqual(first.raw, { ...denial, threadId: job.remoteSessionId, turnId: job.remoteTurnId });
+  assert.equal(second.action, "example.org");
+  for (const key of ["reviewId", "riskLevel", "userAuthorization", "action", "rationale", "source"]) assert.equal(third[key], null);
+  assert.match(job.output.rendered, /sample --test.*high.*low.*Specific denial/);
+  assert.doesNotMatch(job.output.rendered, /Review warning|strictReviewRequired|Review\/started/);
+  const log = fs.readFileSync(job.logFile, "utf8");
+  assert.match(log, /Review warning/);
+  assert.match(log, /strictReviewRequired/);
+  assert.match(log, /autoApprovalReview\/started/);
+});
+
+for (const [kind, variants] of Object.entries({
+  usage_limit: ["usageLimitExceeded", "sessionBudgetExceeded", "projectSpendLimitExceeded", "futureSpendLimitExceeded"],
+  rate_limit: ["rateLimitExceeded"],
+  server_error: ["serverOverloaded", "internalServerError"],
+  unauthorized: ["unauthorized"],
+  model_not_found: ["modelNotFound"],
+  context_window: ["contextWindowExceeded"],
+  too_many_denials: ["tooManyDenials"],
+  policy_blocked: ["cyberPolicy", "bioPolicy", "misalignmentPolicyViolation", "inferenceHookDenied"],
+  connection: ["httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts"],
+  other: ["newVariant", "unknownObject"]
+})) {
+  test("final turn codexErrorInfo maps to " + kind + " with the original detail", () => {
+    for (const variant of variants) {
+      const codexErrorInfo = kind === "connection" || variant === "unknownObject"
+        ? { [variant]: { httpStatusCode: 502 } } : variant;
+      const error = { codexErrorInfo, message: "Provider failure", additionalDetails: "Provider details" };
+      const { cli } = direct({
+        events: [{ method: "error", params: { willRetry: false, error: { message: "Intermediate", codexErrorInfo: "other" } } }],
+        error
+      });
+      const failed = cli(...task, "check", "--json");
+      assert.equal(failed.status, 1, failed.stderr);
+      const result = JSON.parse(failed.stdout);
+      assert.equal(result.failureKind, kind, variant);
+      assert.equal(result.status, "failed");
+      assert.match(result.errorMessage, /Provider failure/);
+      assert.match(result.errorMessage, /Provider details/);
+      assert.ok(result.errorMessage.includes(JSON.stringify(codexErrorInfo)));
+      assert.equal(readJob(result.jobId).errorMessage, result.errorMessage);
+    }
+  });
+}
+
+test("willRetry followed by a successful final turn leaves no failure", () => {
+  const error = { codexErrorInfo: "rateLimitExceeded", message: "Temporary rate limit" };
+  const { json } = direct({ events: [{ method: "error", params: { willRetry: true, error } }] });
+  const result = json(...task, "recover");
+  assert.equal(result.status, "completed");
+  assert.equal(result.failureKind, null);
+  assert.equal(result.errorMessage, null);
+  const job = readJob(result.jobId);
+  assert.doesNotMatch(job.output.rendered, /Temporary rate limit/);
+  assert.match(fs.readFileSync(job.logFile, "utf8"), /retrying.*Temporary rate limit/);
+});
+
+for (const exit of ["process", "stdout"]) {
+  test("runtime_exited preserves the partial answer and stderr tail on mid-turn loss of " + exit, () => {
+    const events = [{
+      method: "item/completed",
+      params: { item: { type: "agentMessage", id: "partial", text: "Partial progress", phase: "commentary" } }
+    }];
+    const { cli } = direct({ events, exit });
+    const failed = cli(...task, "try", "--json");
+    assert.equal(failed.status, 1, failed.error?.message ?? failed.stderr);
+    const result = JSON.parse(failed.stdout);
+    assert.equal(result.status, "failed");
+    assert.equal(result.failureKind, "runtime_exited");
+    assert.equal(result.finalMessage, "Partial progress");
+    assert.match(result.errorMessage, /fixture stderr tail/);
+    assert.doesNotMatch(result.errorMessage, /early stderr/);
+    assert.equal(readJob(result.jobId).failureKind, "runtime_exited");
+  });
+}
+
+test("verbose output keeps large command payloads and raw request bodies on disk", () => {
+  const data = "protocol-only ".repeat(80000);
+  const item = { type: "commandExecution", command: "print", status: "completed", exitCode: 0, aggregatedOutput: data };
+  const events = [{ method: "item/completed", params: { item } }];
+  const requests = [{ method: "item/tool/call", params: { tool: "echo", arguments: { data } } }];
+  const { json, cli } = direct({ events, requests });
+  const job = json(...task, "test");
+  const verbose = json("result", job.jobId, "--verbose");
+  assert.match(verbose.log, /Command completed: print/);
+  assert.doesNotMatch(JSON.stringify(verbose), /protocol-only/);
+  assert.doesNotMatch(cli("result", job.jobId, "--verbose").stdout, /protocol-only/);
+  const messages = fs.readFileSync(verbose.eventsFile, "utf8").trim().split("\n").map(JSON.parse);
+  assert.ok(messages.some(m => m.params?.item?.aggregatedOutput === data));
+  assert.ok(messages.some(m => m.params?.arguments?.data === data));
+  assert.equal(readJob(job.jobId).denials[0].raw.arguments.data, data);
 });

@@ -21,7 +21,7 @@ export function statusLine(job) {
   return [sessionLine(job), detail, job.logFile].filter(Boolean).join(" | ");
 }
 
-export function render(job, notes = []) {
+export function render(job) {
   const lines = [
     `# Oz Result (${job.target} | ${job.id})`,
     `- Status: ${job.status}${job.phase && job.phase !== job.status ? " (" + job.phase + ")" : ""}`
@@ -41,7 +41,7 @@ export function render(job, notes = []) {
       lines.push(`  - ${[option.label, option.description].filter(Boolean).join(" — ")}`);
     }
   }
-  for (const note of notes) lines.push(`- Note: ${note}`);
+  for (const note of job.output?.notes ?? []) lines.push(`- Note: ${note}`);
   lines.push(`- Log: ${job.logFile}`);
   if (job.output) lines.push("", "## Output", job.output.finalMessage);
   return lines.join("\n");

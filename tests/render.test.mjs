@@ -40,7 +40,8 @@ test("progress and callbacks persist before completion and render alongside the 
   assert.equal(result.data.denials[0].rationale, denial.rationale);
   assert.equal(result.data.denials[0].raw, undefined);
   const verbose = await main(["result", snapshot.id, "--verbose"], [adapter]);
-  assert.deepEqual(verbose.data.denials, [denial]);
+  assert.deepEqual(verbose.data.denials, result.data.denials);
+  assert.deepEqual(verbose.data.notes, ["network unchanged"]);
   assert.equal(result.data.finalMessage, finalMessage);
   assert.ok(result.text.endsWith(finalMessage));
   for (const value of ["Original error", "Specific reason", "write", "high", "low", "Where?", "Here",

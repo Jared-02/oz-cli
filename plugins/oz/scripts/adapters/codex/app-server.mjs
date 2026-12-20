@@ -12,6 +12,7 @@ import fs from "node:fs";
 import net from "node:net";
 import process from "node:process";
 import readline from "node:readline";
+import { serverReply } from "./interactions.mjs";
 import { parseBrokerEndpoint } from "../../lib/broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
 import { spawnCommand, terminateProcessTree } from "../../lib/process.mjs";
@@ -24,9 +25,9 @@ export const BROKER_BUSY_RPC_CODE = -32001;
 
 /** @type {ClientInfo} */
 const DEFAULT_CLIENT_INFO = {
-  title: "Codex Plugin",
-  name: "Claude Code",
-  version: PLUGIN_MANIFEST.version ?? "0.0.0"
+  title: "oz",
+  name: "oz",
+  version: PLUGIN_MANIFEST.version
 };
 
 /** @type {InitializeCapabilities} */
@@ -40,10 +41,6 @@ const DEFAULT_CAPABILITIES = {
     "item/reasoning/textDelta"
   ]
 };
-
-function buildJsonRpcError(code, message, data) {
-  return data === undefined ? { code, message } : { code, message, data };
-}
 
 function createProtocolError(message, data) {
   const error = /** @type {ProtocolError} */ (new Error(message));
@@ -85,9 +82,10 @@ class AppServerClientBase {
    */
   request(method, params) {
     if (this.closed) {
-      throw new Error("codex app-server client is closed.");
+      return Promise.reject(new Error("codex app-server client is closed."));
     }
 
+    if (this.exitResolved) return Promise.reject(this.exitError);
     const id = this.nextId;
     this.nextId += 1;
 
@@ -128,6 +126,7 @@ class AppServerClientBase {
       return;
     }
 
+    if (message.method) this.options.callbacks?.onEvent(message);
     if (message.id !== undefined && message.method) {
       this.handleServerRequest(message);
       return;
@@ -154,10 +153,9 @@ class AppServerClientBase {
   }
 
   handleServerRequest(message) {
-    this.sendMessage({
-      id: message.id,
-      error: buildJsonRpcError(-32601, `Unsupported server request: ${message.method}`)
-    });
+    const reply = serverReply(message, this.options.callbacks);
+    this.sendMessage(reply);
+    this.options.callbacks?.onEvent(reply);
   }
 
   handleExit(error) {
@@ -166,10 +164,10 @@ class AppServerClientBase {
     }
 
     this.exitResolved = true;
-    this.exitError = error ?? null;
+    this.exitError = error ?? new Error("codex app-server connection closed.");
 
     for (const pending of this.pending.values()) {
-      pending.reject(this.exitError ?? new Error("codex app-server connection closed."));
+      pending.reject(this.exitError);
     }
     this.pending.clear();
     this.resolveExit(undefined);
@@ -197,22 +195,22 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     this.proc.stderr.setEncoding("utf8");
 
     this.proc.stderr.on("data", (chunk) => {
-      this.stderr += chunk;
+      this.stderr = (this.stderr + chunk).slice(-4096);
     });
 
     this.proc.on("error", (error) => {
       this.handleExit(error);
     });
 
-    this.proc.on("exit", (code, signal) => {
-      const stderr = this.stderr.trim();
-      const detail =
-        code === 0
-          ? null
-          : createProtocolError(
-              `codex app-server exited unexpectedly (${signal ? `signal ${signal}` : `exit ${code}`}).${stderr ? `\n${stderr}` : ""}`
-            );
-      this.handleExit(detail);
+    this.proc.stdin.on("error", error => this.handleExit(error));
+    // "close" follows the last data on stderr. "exit" can race that data.
+    this.proc.on("close", (code, signal) => {
+      this.handleExit(new Error("codex app-server exited (" + (signal ?? code) + ")."));
+    });
+    this.proc.stdout.on("end", () => {
+      // A broken output pipe ends the protocol even if the server is still
+      // reading stdin. Start shutdown so its stderr drains and close fires.
+      if (!this.closed) void this.close(true);
     });
 
     this.readline = readline.createInterface({ input: this.proc.stdout });
@@ -227,12 +225,8 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     this.notify("initialized", {});
   }
 
-  async close() {
-    if (this.closed) {
-      await this.exitPromise;
-      return;
-    }
-
+  async close(lostOutput = false) {
+    if (this.closed) return this.exitPromise;
     this.closed = true;
 
     if (this.readline) {
@@ -254,7 +248,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
               // to avoid crashing the host process during shutdown.
             }
           } else {
-            this.proc.kill("SIGTERM");
+            this.proc.kill(lostOutput ? "SIGKILL" : "SIGTERM");
           }
         }
       }, 50).unref?.();
@@ -331,6 +325,7 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 }
 
 export class CodexAppServerClient {
+  /** @param {CodexAppServerClientOptions} options */
   static async connect(cwd, options = {}) {
     let brokerEndpoint = null;
     if (!options.disableBroker) {

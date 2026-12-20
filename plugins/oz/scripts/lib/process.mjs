@@ -2,6 +2,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import process from "node:process";
 
+export function bashPath(value, platform = process.platform) {
+  if (platform !== "win32") return value;
+  return value.replaceAll("\\", "/").replace(/^([a-z]):\//i, (_, drive) => "/" + drive.toLowerCase() + "/");
+}
+
 export function spawnCommand(command, args, options) {
   return spawn(command, args, {
     windowsHide: true,

@@ -104,8 +104,19 @@ test("retention prunes terminal jobs with their logs and keeps running and queue
   assert.equal(listJobs().length, 3);
   for (const job of jobs) {
     assert.equal(fs.existsSync(job.logFile), job.status !== "completed");
+    assert.equal(fs.existsSync(job.logFile.replace(/\.log$/, ".events.ndjson")), job.status !== "completed");
     assert.equal(listJobs().some(row => row.id === job.id), job.status !== "completed");
   }
+});
+
+test("status prioritizes active jobs and caps the list at ten or --limit", async () => {
+  const { data } = await cli(...run, "oldest");
+  const oldest = readJob(data.jobId);
+  save({ ...oldest, status: "running", pid: process.pid });
+  let latest;
+  for (let i = 0; i < 11; i++) latest = (await cli(...run, "finished")).data;
+  assert.equal((await cli("status")).data.length, 10);
+  assert.deepEqual((await cli("status", "--limit", "2")).data.map(row => row.jobId), [oldest.id, latest.jobId]);
 });
 
 test("a live queued worker and a newly handed-off PID survive stale orphan checks", async () => {
@@ -157,7 +168,8 @@ test("fresh and resumed jobs exclude competing job, UUID and resume-last attempt
   for (const args of [["--resume", job.id], ["--resume", job.remoteSessionId], ["--resume-last"]]) {
     const result = await cli(...run, ...args, "overlap");
     assert.equal(result.exitCode, 1);
-    assert.match(result.data.errorMessage, /is in use/);
+    assert.ok(result.data.errorMessage.includes("PID " + job.pid));
+    assert.match(result.data.errorMessage, /oz status.*--fresh/);
   }
   assert.equal((await cli("cancel")).data.status, "cancelled");
   await owner.done;
@@ -238,6 +250,11 @@ test("resume inherits latest settings including nulls and cwd across workspaces"
   assert.equal(job.model, "v2");
   assert.equal(job.effort, null);
   const override = await cli(...run, "--resume", job.remoteSessionId, "--add-dir", "other", "--mode", "native", "edit");
+  assert.equal(override.data.network, "native");
+  const changed = await cli(...run, "--resume-last", "--mode", "auto", "new mode");
+  assert.equal(changed.data.network, "on");
+  const explicit = await cli(...run, "--resume-last", "--mode", "native", "--network", "off", "edit");
+  assert.equal(explicit.data.network, "off");
   assert.equal(readJob(override.data.jobId).cwd, cwd);
   assert.deepEqual(readJob(override.data.jobId).addDirs, [path.join(cwd, "other")]);
 });

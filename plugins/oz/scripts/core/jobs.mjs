@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isAlive, spawnCommand, terminateProcessTree } from "../lib/process.mjs";
-import { active, home, prune, readJob, save, sessionKey, tryLock } from "./store.mjs";
+import { active, eventsFile, home, lockOwner, prune, readJob, save, sessionKey, tryLock } from "./store.mjs";
 import { agentEnv } from "./config.mjs";
 import { render, summary } from "./render.mjs";
 
@@ -18,7 +18,9 @@ export function newJob({ hostSessionId, target, jobClass, request, retention, ti
   const { cwd, workspaceRoot, mode, network, model, effort, depth } = request;
   const logFile = path.join(home(), "logs", id + ".log");
   fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(logFile, "", { flag: "wx", mode: 0o600 });
+  for (const file of [logFile, eventsFile(logFile)]) {
+    fs.writeFileSync(file, "", { flag: "wx", mode: 0o600 });
+  }
   return {
     id, host: process.env.OZ_HOST ?? "cli", hostSessionId, target, jobClass,
     status: "queued", phase: "queued", workspaceRoot, cwd,
@@ -37,10 +39,10 @@ function log(job, message) {
 function finish(job, status, failureKind = null, errorMessage = null, finalMessage = "", notes = []) {
   Object.assign(job, {
     status, phase: status, failureKind, errorMessage, pid: null,
-    completedAt: new Date().toISOString(), output: { finalMessage, rendered: "" }
+    completedAt: new Date().toISOString(), output: { finalMessage, rendered: "", notes }
   });
   job.summary = summary(finalMessage || errorMessage || job.title);
-  job.output.rendered = render(job, notes);
+  job.output.rendered = render(job);
   log(job, [status, errorMessage, ...notes].filter(Boolean).join("\n"));
   save(job);
   prune(job.request.retention);
@@ -93,8 +95,14 @@ export async function runJob(job, adapter) {
   /** @type {(() => void) | null} */
   let release = null;
   function lock(id) {
-    release = tryLock(sessionKey(job.target, id));
-    if (!release) throw new Error(`Session ${id} on ${job.target} is in use.`);
+    const key = sessionKey(job.target, id);
+    release = tryLock(key);
+    if (!release) {
+      const pid = lockOwner(key);
+      const owner = isAlive(Number(pid)) ? " by another oz process (PID " + pid + ")" : "";
+      throw new Error("Session " + id + " on " + job.target + " is in use" + owner +
+        ". oz status lists running jobs. --fresh starts a new session.");
+    }
   }
 
   /** @type {import("./contract").AdapterCallbacks} */
@@ -113,6 +121,7 @@ export async function runJob(job, adapter) {
         save(job);
       }
     },
+    onEvent(event) { fs.appendFileSync(eventsFile(job.logFile), JSON.stringify(event) + "\n"); },
     onLog(title, body) { log(job, title + "\n" + body); },
     onDenial(denial) { job.denials.push(denial); save(job); },
     onQuestion(question) { job.pendingQuestions.push(question); save(job); }

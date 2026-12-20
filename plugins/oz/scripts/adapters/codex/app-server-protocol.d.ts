@@ -4,9 +4,21 @@ import type {
   InitializeCapabilities,
   InitializeParams,
   InitializeResponse,
-  ServerNotification
+  ServerNotification,
+  ServerRequest,
+  ExecCommandApprovalResponse,
+  ApplyPatchApprovalResponse
 } from "../../../.generated/app-server-types/index.js";
 import type {
+  CommandExecutionRequestApprovalResponse,
+  FileChangeRequestApprovalResponse,
+  McpServerElicitationRequestResponse,
+  PermissionsRequestApprovalResponse,
+  ToolRequestUserInputResponse,
+  GetAccountParams,
+  GetAccountResponse,
+  ConfigReadParams,
+  ConfigReadResponse,
   ExternalAgentConfigImportParams,
   ExternalAgentConfigImportResponse,
   ReviewStartParams,
@@ -31,6 +43,7 @@ import type {
 } from "../../../.generated/app-server-types/v2/index.js";
 
 export type {
+  ServerRequest,
   ClientInfo,
   InitializeCapabilities,
   InitializeParams,
@@ -48,7 +61,15 @@ export type {
 export type ThreadStartParams = Omit<RawThreadStartParams, "persistExtendedHistory">;
 export type ThreadResumeParams = Omit<RawThreadResumeParams, "persistExtendedHistory">;
 
+export type ServerReply = { id: ServerRequest["id"] } & (
+  | { result: CommandExecutionRequestApprovalResponse | FileChangeRequestApprovalResponse
+    | PermissionsRequestApprovalResponse | McpServerElicitationRequestResponse
+    | ExecCommandApprovalResponse | ApplyPatchApprovalResponse | ToolRequestUserInputResponse }
+  | { error: { code: number; message: string } }
+);
+
 export interface CodexAppServerClientOptions {
+  callbacks?: import("../../core/contract").AdapterCallbacks;
   env?: NodeJS.ProcessEnv;
   clientInfo?: ClientInfo;
   capabilities?: InitializeCapabilities;
@@ -58,6 +79,8 @@ export interface CodexAppServerClientOptions {
 }
 
 export interface AppServerMethodMap {
+  "account/read": { params: GetAccountParams; result: GetAccountResponse };
+  "config/read": { params: ConfigReadParams; result: ConfigReadResponse };
   initialize: { params: InitializeParams; result: InitializeResponse };
   "externalAgentConfig/import": { params: ExternalAgentConfigImportParams; result: ExternalAgentConfigImportResponse };
   "thread/start": { params: ThreadStartParams; result: ThreadStartResponse };

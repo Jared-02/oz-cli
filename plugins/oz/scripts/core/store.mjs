@@ -70,15 +70,29 @@ export function inScope(job, hostSessionId, workspaceRoot) {
   return job.hostSessionId === hostSessionId && (hostSessionId !== null || job.workspaceRoot === workspaceRoot);
 }
 
+export function eventsFile(logFile) {
+  return logFile.replace(/\.log$/, ".events.ndjson");
+}
+
 export function prune(retention = 200) {
   for (const job of listJobs().filter(job => !active(job)).slice(retention)) {
     fs.rmSync(jobFile(job.id), { force: true });
+    fs.rmSync(eventsFile(job.logFile), { force: true });
     fs.rmSync(job.logFile, { force: true });
   }
 }
 
 export function sessionKey(target, remoteSessionId) {
   return createHash("sha256").update(JSON.stringify([target, remoteSessionId])).digest("hex");
+}
+
+export function lockOwner(key) {
+  try {
+    return fs.readFileSync(path.join(home(), "locks", key + ".lock"), "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  }
 }
 
 // A contender must see a dead owner both before and under the reclaim lock.
@@ -102,23 +116,15 @@ export function tryLock(key) {
       fs.unlinkSync(temp);
     }
   }
-  function owner() {
-    try {
-      return fs.readFileSync(file, "utf8");
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      return null;
-    }
-  }
   const release = create();
   if (release) return release;
-  const stale = owner();
+  const stale = lockOwner(key);
   if (stale === null) return create();
   if (isAlive(Number(stale))) return null;
   const guard = tryLock(key + ".reap");
   if (!guard) return null;
   try {
-    if (owner() === stale && !isAlive(Number(stale))) fs.unlinkSync(file);
+    if (lockOwner(key) === stale && !isAlive(Number(stale))) fs.unlinkSync(file);
     return create();
   } finally {
     guard();

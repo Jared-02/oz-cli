@@ -1,6 +1,7 @@
 // Modified for oz.
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
@@ -15,8 +16,8 @@ function brokerRoot() {
 }
 
 export function createBrokerSessionDir() {
-  fs.mkdirSync(brokerRoot(), { recursive: true, mode: 0o700 });
-  return fs.mkdtempSync(path.join(brokerRoot(), "session-"));
+  // Unix socket paths have a 104-byte limit on macOS, independent of OZ_HOME.
+  return fs.mkdtempSync(path.join(os.tmpdir(), "oz-"));
 }
 
 function connectToEndpoint(endpoint) {
