@@ -5,7 +5,6 @@ import path from "node:path";
 
 import { ensureAbsolutePath } from "../../lib/fs.mjs";
 
-export const TRANSCRIPT_PATH_ENV = "CODEX_COMPANION_TRANSCRIPT_PATH";
 const CLAUDE_PROJECTS_DIR = path.join(os.homedir(), ".claude", "projects");
 
 function resolveUserPath(cwd, value) {
@@ -18,12 +17,7 @@ function resolveUserPath(cwd, value) {
   return ensureAbsolutePath(cwd, value);
 }
 
-export function resolveClaudeSessionPath(cwd, options = {}) {
-  const requestedPath = options.source || process.env[TRANSCRIPT_PATH_ENV];
-  if (!requestedPath) {
-    throw new Error("Could not identify the current Claude transcript. Retry with --source <path-to-claude-jsonl>.");
-  }
-
+export function resolveClaudeSessionPath(cwd, requestedPath) {
   const sourcePath = resolveUserPath(cwd, requestedPath);
   if (path.extname(sourcePath) !== ".jsonl") {
     throw new Error(`Claude session source must be a JSONL file: ${sourcePath}`);

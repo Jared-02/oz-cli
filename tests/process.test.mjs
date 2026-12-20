@@ -54,3 +54,16 @@ test("terminateProcessTree treats missing Windows processes as already stopped",
   assert.equal(outcome.result.status, 128);
   assert.match(outcome.result.stdout, /not found/i);
 });
+
+test("terminateProcessTree falls back to the PID on ESRCH for a non-leader", () => {
+  const attempts = [];
+  const outcome = terminateProcessTree(101, {
+    platform: "linux", signal: "SIGKILL",
+    killImpl(pid, signal) {
+      attempts.push([pid, signal]);
+      if (pid < 0) throw Object.assign(new Error(), { code: "ESRCH" });
+    }
+  });
+  assert.equal(outcome.delivered, true);
+  assert.deepEqual(attempts, [[-101, "SIGKILL"], [101, "SIGKILL"]]);
+});

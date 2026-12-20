@@ -1,128 +1,32 @@
-export function parseArgs(argv, config = {}) {
-  const valueOptions = new Set(config.valueOptions ?? []);
-  const booleanOptions = new Set(config.booleanOptions ?? []);
-  const aliasMap = config.aliasMap ?? {};
+// Modified for oz.
+export function parseArgs(argv, { valueOptions = [], booleanOptions = [], repeatable = [] } = {}) {
   const options = {};
   const positionals = [];
-  let passthrough = false;
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index];
-
-    if (passthrough) {
-      positionals.push(token);
-      continue;
-    }
-
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
     if (token === "--") {
-      passthrough = true;
-      continue;
+      positionals.push(...argv.slice(i + 1));
+      break;
     }
-
-    if (!token.startsWith("-") || token === "-") {
+    if (!token.startsWith("--")) {
       positionals.push(token);
       continue;
     }
-
-    if (token.startsWith("--")) {
-      const [rawKey, inlineValue] = token.slice(2).split("=", 2);
-      const key = aliasMap[rawKey] ?? rawKey;
-
-      if (booleanOptions.has(key)) {
-        options[key] = inlineValue === undefined ? true : inlineValue !== "false";
-        continue;
+    const equal = token.indexOf("=");
+    const key = token.slice(2, equal === -1 ? undefined : equal);
+    const inline = equal === -1 ? undefined : token.slice(equal + 1);
+    if (booleanOptions.includes(key)) {
+      options[key] = inline !== "false";
+    } else if (valueOptions.includes(key) || repeatable.includes(key)) {
+      const value = inline ?? argv[++i];
+      if (!value || (inline === undefined && value.startsWith("--"))) {
+        throw new Error(`Missing value for --${key}`);
       }
-
-      if (valueOptions.has(key)) {
-        const nextValue = inlineValue ?? argv[index + 1];
-        if (nextValue === undefined) {
-          throw new Error(`Missing value for --${rawKey}`);
-        }
-        options[key] = nextValue;
-        if (inlineValue === undefined) {
-          index += 1;
-        }
-        continue;
-      }
-
-      positionals.push(token);
-      continue;
+      if (repeatable.includes(key)) (options[key] ??= []).push(value);
+      else options[key] = value;
+    } else {
+      throw new Error(`Unknown option: --${key}`);
     }
-
-    const shortKey = token.slice(1);
-    const key = aliasMap[shortKey] ?? shortKey;
-
-    if (booleanOptions.has(key)) {
-      options[key] = true;
-      continue;
-    }
-
-    if (valueOptions.has(key)) {
-      const nextValue = argv[index + 1];
-      if (nextValue === undefined) {
-        throw new Error(`Missing value for -${shortKey}`);
-      }
-      options[key] = nextValue;
-      index += 1;
-      continue;
-    }
-
-    positionals.push(token);
   }
-
   return { options, positionals };
-}
-
-export function splitRawArgumentString(raw) {
-  const tokens = [];
-  let current = "";
-  let quote = null;
-  let escaping = false;
-
-  for (const character of raw) {
-    if (escaping) {
-      current += character;
-      escaping = false;
-      continue;
-    }
-
-    if (character === "\\") {
-      escaping = true;
-      continue;
-    }
-
-    if (quote) {
-      if (character === quote) {
-        quote = null;
-      } else {
-        current += character;
-      }
-      continue;
-    }
-
-    if (character === "'" || character === "\"") {
-      quote = character;
-      continue;
-    }
-
-    if (/\s/.test(character)) {
-      if (current) {
-        tokens.push(current);
-        current = "";
-      }
-      continue;
-    }
-
-    current += character;
-  }
-
-  if (escaping) {
-    current += "\\";
-  }
-
-  if (current) {
-    tokens.push(current);
-  }
-
-  return tokens;
 }

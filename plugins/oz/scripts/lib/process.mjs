@@ -1,5 +1,26 @@
-import { spawnSync } from "node:child_process";
+// Modified for oz.
+import { spawn, spawnSync } from "node:child_process";
 import process from "node:process";
+
+export function spawnCommand(command, args, options) {
+  return spawn(command, args, {
+    windowsHide: true,
+    shell: process.platform === "win32" && command !== process.execPath ? (process.env.SHELL || true) : false,
+    ...options
+  });
+}
+
+export function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    if (error.code === "EPERM") return true;
+    throw error;
+  }
+}
 
 export function runCommand(command, args = [], options = {}) {
   const result = spawnSync(command, args, {
@@ -97,23 +118,19 @@ export function terminateProcessTree(pid, options = {}) {
     throw new Error(formatCommandFailure(result));
   }
 
+  const signal = options.signal ?? "SIGTERM";
   try {
-    killImpl(-pid, "SIGTERM");
+    killImpl(-pid, signal);
     return { attempted: true, delivered: true, method: "process-group" };
   } catch (error) {
-    if (error?.code !== "ESRCH") {
-      try {
-        killImpl(pid, "SIGTERM");
-        return { attempted: true, delivered: true, method: "process" };
-      } catch (innerError) {
-        if (innerError?.code === "ESRCH") {
-          return { attempted: true, delivered: false, method: "process" };
-        }
-        throw innerError;
-      }
-    }
-
-    return { attempted: true, delivered: false, method: "process-group" };
+    if (error.code !== "ESRCH" && error.code !== "EPERM") throw error;
+  }
+  try {
+    killImpl(pid, signal);
+    return { attempted: true, delivered: true, method: "process" };
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+    return { attempted: true, delivered: false, method: "process" };
   }
 }
 

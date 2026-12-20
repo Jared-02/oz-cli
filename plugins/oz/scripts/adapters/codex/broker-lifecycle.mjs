@@ -1,20 +1,22 @@
 // Modified for oz.
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
-import { spawn } from "node:child_process";
+import { spawnCommand } from "../../lib/process.mjs";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../../lib/broker-endpoint.mjs";
-import { resolveStateDir } from "../../lib/state.mjs";
+import { home, atomicWrite } from "../../core/store.mjs";
+import { resolveWorkspaceRoot } from "../../lib/workspace.mjs";
 
-export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
-export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
-const BROKER_STATE_FILE = "broker.json";
+function brokerRoot() {
+  return path.join(home(), "brokers");
+}
 
-export function createBrokerSessionDir(prefix = "cxc-") {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+export function createBrokerSessionDir() {
+  fs.mkdirSync(brokerRoot(), { recursive: true, mode: 0o700 });
+  return fs.mkdtempSync(path.join(brokerRoot(), "session-"));
 }
 
 function connectToEndpoint(endpoint) {
@@ -59,7 +61,7 @@ export async function sendBrokerShutdown(endpoint) {
 
 export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, env = process.env }) {
   const logFd = fs.openSync(logFile, "a");
-  const child = spawn(process.execPath, [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile], {
+  const child = spawnCommand(process.execPath, [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile], {
     cwd,
     env,
     detached: true,
@@ -71,7 +73,8 @@ export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile
 }
 
 function resolveBrokerStateFile(cwd) {
-  return path.join(resolveStateDir(cwd), BROKER_STATE_FILE);
+  const key = createHash("sha256").update(resolveWorkspaceRoot(cwd)).digest("hex");
+  return path.join(brokerRoot(), key + ".json");
 }
 
 export function loadBrokerSession(cwd) {
@@ -80,17 +83,11 @@ export function loadBrokerSession(cwd) {
     return null;
   }
 
-  try {
-    return JSON.parse(fs.readFileSync(stateFile, "utf8"));
-  } catch {
-    return null;
-  }
+  return JSON.parse(fs.readFileSync(stateFile, "utf8"));
 }
 
 export function saveBrokerSession(cwd, session) {
-  const stateDir = resolveStateDir(cwd);
-  fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`, "utf8");
+  atomicWrite(resolveBrokerStateFile(cwd), session);
 }
 
 export function clearBrokerSession(cwd) {

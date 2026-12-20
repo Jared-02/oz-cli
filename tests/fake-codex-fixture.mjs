@@ -265,6 +265,9 @@ if (args[0] !== "app-server") {
   process.exit(1);
 }
 const bootState = loadState();
+bootState.env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  ["OZ_HOST", "OZ_HOST_SESSION_ID", "OZ_TRANSCRIPT_PATH", "OZ_DEPTH"].includes(key)));
+
 bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
 saveState(bootState);
 
@@ -439,6 +442,7 @@ rl.on("line", (line) => {
         const turnId = nextTurnId(state);
         thread.updatedAt = now();
 	        state.lastTurnStart = {
+            pid: process.pid,
 	          threadId: message.params.threadId,
 	          turnId,
 	          model: message.params.model ?? null,
@@ -604,6 +608,7 @@ rl.on("line", (line) => {
 
 	      case "turn/interrupt": {
 	        state.lastInterrupt = {
+            pid: process.pid,
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId
 	        };
