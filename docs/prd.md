@@ -434,7 +434,7 @@ interface JobRecord {
   failureKind: FailureKind | null;
   errorMessage: string | null;
   request: Record<string, unknown>;  // 完整任务请求（prompt、cwd、mode、network、addDirs、model、effort、续接目标等），供后台 worker 与续接使用
-  output: { finalMessage: string; rendered: string } | null; // 最终答复原文与渲染结果
+  output: { finalMessage: string; rendered: string; notes: string[] } | null; // 最终答复原文、渲染结果与 Adapter 注明的事实（如参数未生效）
   pid: number | null;
   logFile: string;
   createdAt: string;
