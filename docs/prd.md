@@ -390,7 +390,7 @@ interface ApprovalDenial {
   riskLevel?: string | null;
   userAuthorization?: string | null; // auto reviewer 评估的用户授权程度
   action?: string | null;            // 动作摘要，原始结构见 raw
-  rationale: string;
+  rationale: string | null;          // 协议为 UNSTABLE，载荷缺失时为 null
   source?: string | null;            // decisionSource，或兜底时的请求方法
   raw?: unknown;                     // 原始载荷（协议标注为 UNSTABLE）
   timestamp: string;
@@ -453,7 +453,12 @@ interface TargetAdapter {
   readonly displayName: string;      // e.g. "Codex CLI"
 
   checkAvailability(cwd: string): Promise<{ available: boolean; version?: string; detail: string }>;
-  checkAuth(cwd: string): Promise<{ authenticated: boolean; provider?: string; detail: string }>;
+  checkAuth(cwd: string): Promise<{
+    authenticated: boolean;
+    provider?: string;
+    detail: string;
+    config?: Record<string, { value: unknown; source?: unknown }>; // 供 setup 展示生效配置及其来源层
+  }>;
 
   runTask(request: AdapterTaskRequest, callbacks: AdapterCallbacks): Promise<AdapterTaskResult>;
   runReview?(request: AdapterReviewRequest, callbacks: AdapterCallbacks): Promise<AdapterReviewResult>;
@@ -501,6 +506,7 @@ interface AdapterReviewRequest {
 interface AdapterCallbacks {
   onProgress(event: { message: string; phase?: string | null }): void; // 写日志并更新 phase
   onLog(title: string, body: string): void;                            // 只写日志的完整内容块
+  onEvent(event: unknown): void;                                       // 原始协议事件，逐行写入 <job>.events.ndjson
   onRemoteSession(ids: { remoteSessionId: string; remoteTurnId: string | null }): void; // 一旦得知即回报，供会话锁、取消与续接使用
   onDenial(denial: ApprovalDenial): void;
   onQuestion(question: PendingQuestion): void;
