@@ -170,7 +170,7 @@ Claude Code Plugin 外壳严格保持“**极薄、零业务逻辑**”：
    - **Broker 必须转发 `ServerRequest`**：现有 Broker 内部连接与客户端共用同一基类，会自行应答 `-32601`，请求到不了发起任务的客户端，`denials[]` 将永远为空。改造后 Broker 将 `ServerRequest` 转发给当前流所属的 socket，并把应答回传 App Server。
 3. **外部 Agent 提问**：Codex 有两条提问通道，都要透传。
    - **异步提问**：`agentMessage` 项带 `delivery: "async"` 与 `questions`（每项含 `title`、`options`），外部 Agent 提问后继续工作，无需应答。Oz 将其收集到 `pendingQuestions[]`（`delivery: "async"`）。
-   - **同步提问**（`item/tool/requestUserInput`，带 `isBlocking` 标志）：任务运行期间主 Agent 不在环内（宿主原生后台任务仅在进程退出时通知），桥无法同步取得主 Agent 的回答。无论是否阻塞，统一立即如实应答，按协议结构返回 `{ answers: { [questionId]: { answers: ["委派方当前无法同步作答，问题已转交，将在本轮结束后答复"] } } }`，由外部 Agent 自行决定继续其他工作、基于假设推进或收尾提问。问题记录到 `pendingQuestions[]`（`delivery: "sync"`，含 `header`、`question`、`isBlocking`，选项保留 `label` 与 `description`）。该请求在协议中标注为 EXPERIMENTAL，开发时需确认非实验模式（`experimentalApi: false`）下是否会被触发。
+   - **同步提问**（`item/tool/requestUserInput`，带 `isBlocking` 标志）：任务运行期间主 Agent 不在环内（宿主原生后台任务仅在进程退出时通知），桥无法同步取得主 Agent 的回答。无论是否阻塞，统一立即如实应答，按协议结构返回 `{ answers: { [questionId]: { answers: ["委派方当前无法同步作答，问题已转交，将在本轮结束后答复"] } } }`，由外部 Agent 自行决定继续其他工作、基于假设推进或收尾提问。问题记录到 `pendingQuestions[]`（`delivery: "sync"`，含 `header`、`question`、`isBlocking`，选项保留 `label` 与 `description`）。该请求在协议中标注为 EXPERIMENTAL。实测（`codex-cli 0.179.0`，`experimentalApi: false`）：要求 Codex 提问时，它调用 `request_user_input_async`，以 `delivery: "async"` 的 `agentMessage` 下发，未出现 `item/tool/requestUserInput`；同步通道仍按上述格式应答，以防协议下发。异步提问项的 `phase` 为 `final_answer`，但轮次随后继续，任务结束只能以主线程的 `turn/completed` 为准。
    - 两类问题都在最终输出中列出，主 Agent 通过 `--resume <job-id>` 以自然语言作答。
 4. **如实回报**：被拒或提问的任务必须如实回报原因、部分进展与外部 Agent 的最终答复原文，不做额外裁决。
 
@@ -253,7 +253,8 @@ Oz 不提供逐项放行命令，也不替任何一方裁决。auto reviewer 拒
    - `oz cancel` 通知所属进程中止：POSIX 发送 `SIGTERM`，所属进程经 Adapter 中断远端轮次（Codex 在自身连接上发 `turn/interrupt`），写入 `cancelled` 终态后退出；Windows 无法优雅通知，直接结束进程树。
    - `oz cancel` 等待所属进程退出，超时则强制结束。仅当所属进程退出时仍未写入终态，才由 `oz cancel` 写入 `cancelled`，并调用 Adapter 的 `cancel(job)` 做进程外兜底。
    - 信号必须能送达非进程组长：宿主原生后台运行的 `oz` 进程不一定是进程组长，而现有 `terminateProcessTree` 在 `kill(-pid)` 返回 `ESRCH` 后直接放弃，不再尝试 `kill(pid)`（已实测）。现有直连模式的 `interruptAppServerTurn` 另起一个 App Server 去中断别的进程中的轮次，也无法生效。
-   - `SessionEnd` 取消本会话运行中任务时走同一路径（受 Hook 超时约束）。
+   - `SessionEnd` 取消本会话运行中任务时走同一路径（Claude Code 中所有 `SessionEnd` Hook 共享 1.5 秒预算；来不及写入终态的任务由孤儿检测兜底）。
+   - 已知边界（实测，`codex-cli 0.179.0`）：`turn/interrupt` 使轮次以 `interrupted` 中止，但外部 Agent 已启动的命令进程不随之结束。直连路径下 Oz 关闭 App Server 时沙箱进程随之退出；Broker 路径下该进程持续到自行结束或 Broker 退出。协议的 `command/exec/terminate` 只作用于客户端自己发起的 `command/exec`，无法终止 Agent 启动的命令。
 
 #### 5.5.2 Broker 生命周期改进
 
@@ -296,7 +297,7 @@ Oz 不提供逐项放行命令，也不替任何一方裁决。auto reviewer 拒
 - 每次启动外部 Agent 时，将 `OZ_DEPTH` 加 1 后注入其执行环境；`OZ_MAX_DEPTH` 默认 `2`（允许 `claude -> codex -> agy`），可通过环境变量或配置文件调整。
 - 启动前若 `OZ_DEPTH >= OZ_MAX_DEPTH`，拒绝启动，返回非零退出码与 `failureKind: "depth_limit"`。
 - 注入方式需覆盖环境变量会丢失的场景：
-  - 共享 Broker 的 App Server 进程环境在首次启动时即固定，且用户配置 `shell_environment_policy.inherit = "core"` 时会过滤 `OZ_*`；Codex 侧改为在 `thread/start` / `thread/resume` 时通过 `config["shell_environment_policy.set"]` 按线程注入（实现前需实测确认）。
+  - 共享 Broker 的 App Server 进程环境在首次启动时即固定，且用户配置 `shell_environment_policy.inherit = "core"` 时会过滤 `OZ_*`；Codex 侧改为在 `thread/start` / `thread/resume` 时通过 `config["shell_environment_policy.set"]` 按线程注入（已实测，`codex-cli 0.179.0`：`thread/start` 与 `thread/resume` 的 `config["shell_environment_policy.set.OZ_DEPTH"]` 在共享 Broker 上按线程生效，且与配置层中已有的 `set` 条目合并而非覆盖）。
   - `agy` 默认接入共享的 `agy server`，未来 Adapter 需使用 `--no-server`。
 - **宿主身份不下传**：启动外部 Agent（含 Broker 及其 App Server）时，从其环境中移除 `OZ_HOST`、`OZ_HOST_SESSION_ID`、`OZ_TRANSCRIPT_PATH`，只注入 `OZ_DEPTH`。否则外部 Agent 内再调用 `oz` 时会沿用上层宿主的会话 ID，任务记到上层会话名下，出现在其 `sessions` / `status` 中并可能被 `--resume-last` 选中；Broker 的 App Server 环境在首次启动时固定，会把首个调用者的会话 ID 带给之后所有会话的外部 Agent。
 
