@@ -57,7 +57,7 @@ test("oz skill is host-neutral, hidden from the menu and fits the skill listing"
 test("only SessionStart and SessionEnd are registered", () => {
   const { hooks } = JSON.parse(fs.readFileSync(path.join(plugin, "hooks/hooks.json"), "utf8"));
   assert.deepEqual(Object.keys(hooks).sort(), ["SessionEnd", "SessionStart"]);
-  assert.ok(hooks.SessionEnd[0].hooks[0].timeout <= 1.5);
+  assert.ok(hooks.SessionEnd.every(group => group.hooks.every(hook => !("timeout" in hook))));
 });
 
 test("README names every oz command", () => {

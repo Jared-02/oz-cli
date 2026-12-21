@@ -13,6 +13,7 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const readline = require("node:readline");
+const { setTimeout: sleep } = require("node:timers/promises");
 
 	const STATE_PATH = ${JSON.stringify(statePath)};
 	const BEHAVIOR = ${JSON.stringify(behavior)};
@@ -248,9 +249,10 @@ function taskPayload(prompt) {
 // Hold the turn open until every server-initiated request receives a reply.
 let pendingReplies;
 let finishTurn;
-function scriptedTurn(state, threadId, turnId, payload) {
+async function scriptedTurn(state, threadId, turnId, payload) {
   send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
-  for (const { method, params } of scenario.events ?? []) {
+  for (const { method, params, waitForFile } of scenario.events ?? []) {
+    while (waitForFile && !fs.existsSync(waitForFile)) await sleep(10, null, { ref: false });
     send({ method, params: params.thread || params.turn ? params : { threadId, turnId, ...params } });
   }
   if (scenario.exit) {
@@ -319,7 +321,7 @@ bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
 saveState(bootState);
 
 const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", (line) => {
+rl.on("line", async (line) => {
   if (!line.trim()) {
     return;
   }
@@ -503,8 +505,9 @@ rl.on("line", (line) => {
         const turnId = nextTurnId(state);
         thread.updatedAt = now();
         state.lastTurnStart = { ...message.params, pid: process.pid, turnId, prompt };
-	        saveState(state);
-	        send({ id: message.id, result: { turn: buildTurn(turnId) } });
+        saveState(state);
+        const earlyCompletion = BEHAVIOR === "with-subagent-early-completion";
+        if (!earlyCompletion) send({ id: message.id, result: { turn: buildTurn(turnId) } });
 
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
           ? structuredReviewPayload(prompt)
@@ -520,15 +523,11 @@ rl.on("line", (line) => {
         }
 
         if (scenario.events || scenario.requests || scenario.error || scenario.exit) {
-          scriptedTurn(state, thread.id, turnId, payload);
+          await scriptedTurn(state, thread.id, turnId, payload);
           break;
         }
 
-        if (
-          BEHAVIOR === "with-subagent" ||
-          BEHAVIOR === "with-late-subagent-message" ||
-          BEHAVIOR === "with-subagent-no-main-turn-completed"
-        ) {
+        if (BEHAVIOR === "with-subagent" || BEHAVIOR === "with-late-subagent-message" || earlyCompletion) {
           const subThread = nextThread(state, thread.cwd, true);
           const subThreadRecord = ensureThread(state, subThread.id);
           subThreadRecord.name = "design-challenger";
@@ -627,9 +626,9 @@ rl.on("line", (line) => {
               }
             });
           }
-          if (BEHAVIOR !== "with-subagent-no-main-turn-completed") {
-            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
-          }
+          const turn = buildTurn(turnId, "completed");
+          send({ method: "turn/completed", params: { threadId: thread.id, turn } });
+          if (earlyCompletion) send({ id: message.id, result: { turn } });
           break;
         }
 

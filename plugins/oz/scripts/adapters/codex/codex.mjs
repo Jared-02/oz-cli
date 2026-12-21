@@ -14,15 +14,10 @@
  *   threadLabels: Map<string, string>,
  *   turnId: string | null,
  *   bufferedNotifications: AppServerNotification[],
- *   completion: Promise<TurnCaptureState>,
- *   resolveCompletion: (state: TurnCaptureState) => void,
+ *   completion: Promise<Turn>,
+ *   resolveCompletion: (turn: Turn) => void,
  *   rejectCompletion: (error: unknown) => void,
  *   finalTurn: Turn | null,
- *   completed: boolean,
- *   finalAnswerSeen: boolean,
- *   pendingCollaborations: Set<string>,
- *   activeSubagentTurns: Set<string>,
- *   completionTimer: ReturnType<typeof setTimeout> | null,
  *   lastAgentMessage: string,
  *   reviewText: string,
  *   runtimeError: string | null,
@@ -64,8 +59,7 @@ async function delegationSettings(client, request) {
   const review = "target" in request;
   const addDirs = review ? [] : request.addDirs;
   const notes = [];
-  // B6 live probe: verify per-thread injection and that this dotted key
-  // merges with the user's other shell_environment_policy.set entries.
+  // Codex 0.179.0 merges this dotted key per thread, even on a shared broker.
   const config = { "shell_environment_policy.set.OZ_DEPTH": String(depth) };
   if (review) {
     if (network !== "native") notes.push("Native review uses the thread's network settings. --network has no effect.");
@@ -305,74 +299,12 @@ function createTurnCaptureState(threadId, options = {}) {
     resolveCompletion,
     rejectCompletion,
     finalTurn: null,
-    completed: false,
-    finalAnswerSeen: false,
-    pendingCollaborations: new Set(),
-    activeSubagentTurns: new Set(),
-    completionTimer: null,
     lastAgentMessage: "",
     reviewText: "",
     runtimeError: null,
     fileChanges: [],
     callbacks: options.callbacks
   };
-}
-
-function clearCompletionTimer(state) {
-  if (state.completionTimer) {
-    clearTimeout(state.completionTimer);
-    state.completionTimer = null;
-  }
-}
-
-function completeTurn(state, turn = null, options = {}) {
-  if (state.completed) {
-    return;
-  }
-
-  clearCompletionTimer(state);
-  state.completed = true;
-
-  if (turn) {
-    state.finalTurn = turn;
-    if (!state.turnId) {
-      state.turnId = turn.id;
-    }
-  } else if (!state.finalTurn) {
-    state.finalTurn = {
-      id: state.turnId ?? "inferred-turn",
-      status: "completed"
-    };
-  }
-
-  if (options.inferred) {
-    state.callbacks.onProgress({ message: "Turn completion inferred after the main thread finished and subagent work drained.", phase: "finalizing" });
-  }
-
-  state.resolveCompletion(state);
-}
-
-function scheduleInferredCompletion(state) {
-  if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
-    return;
-  }
-
-  if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
-    return;
-  }
-
-  clearCompletionTimer(state);
-  state.completionTimer = setTimeout(() => {
-    state.completionTimer = null;
-    if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
-      return;
-    }
-    if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
-      return;
-    }
-    completeTurn(state, null, { inferred: true });
-  }, 250);
-  state.completionTimer.unref?.();
 }
 
 function belongsToTurn(state, message) {
@@ -385,22 +317,14 @@ function belongsToTurn(state, message) {
   return trackedTurnId === null || messageTurnId === null || messageTurnId === trackedTurnId;
 }
 
-function recordItem(state, item, lifecycle, threadId = null) {
+function recordItem(state, item, started, threadId) {
   if (item.type === "collabAgentToolCall") {
-    if (!threadId || threadId === state.threadId) {
-      if (lifecycle === "started" || item.status === "inProgress") {
-        state.pendingCollaborations.add(item.id);
-      } else if (lifecycle === "completed") {
-        state.pendingCollaborations.delete(item.id);
-        scheduleInferredCompletion(state);
-      }
-    }
     for (const receiverThreadId of item.receiverThreadIds ?? []) {
       registerThread(state, receiverThreadId);
     }
   }
 
-  if (lifecycle !== "completed") return;
+  if (started) return;
   const label = labelForThread(state, threadId);
   const { onQuestion, onLog } = state.callbacks;
   if (item.type === "agentMessage") {
@@ -414,13 +338,7 @@ function recordItem(state, item, lifecycle, threadId = null) {
       }
     }
     if (!item.text) return;
-    if (!label) {
-      state.lastAgentMessage = item.text;
-      if (item.phase === "final_answer") {
-        state.finalAnswerSeen = true;
-        scheduleInferredCompletion(state);
-      }
-    }
+    if (!label) state.lastAgentMessage = item.text;
     onLog(label ? "Subagent " + label + " message" : "Assistant message", item.text);
   } else if (item.type === "exitedReviewMode") {
     state.reviewText = item.review;
@@ -454,16 +372,13 @@ function applyTurnNotification(state, message) {
     case "turn/started":
       registerThread(state, message.params.threadId);
       state.threadTurnIds.set(message.params.threadId, message.params.turn.id);
-      if ((message.params.threadId ?? null) !== state.threadId) {
-        state.activeSubagentTurns.add(message.params.threadId);
-      }
       state.callbacks.onProgress({ message: "Turn started (" + message.params.turn.id + ").", phase: "starting" });
       break;
     case "item/started":
     case "item/completed": {
       const { item, threadId } = message.params;
       const started = message.method === "item/started";
-      recordItem(state, item, started ? "started" : "completed", threadId);
+      recordItem(state, item, started, threadId);
       const update = started ? describeStartedItem(state, item) : describeCompletedItem(state, item);
       if (update) state.callbacks.onProgress(update);
       break;
@@ -484,13 +399,10 @@ function applyTurnNotification(state, message) {
       });
       break;
     case "turn/completed":
-      if ((message.params.threadId ?? null) !== state.threadId) {
-        state.activeSubagentTurns.delete(message.params.threadId);
-        scheduleInferredCompletion(state);
-        break;
-      }
+      // Even a final_answer message can be a question followed by more work.
+      if (message.params.threadId !== state.threadId) break;
       state.callbacks.onProgress({ message: "Turn " + message.params.turn.status + ".", phase: "finalizing" });
-      completeTurn(state, message.params.turn);
+      state.resolveCompletion(message.params.turn);
       break;
     default:
       break;
@@ -526,22 +438,16 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     signal.throwIfAborted();
     const response = await startRequest();
     options.onResponse?.(response, state);
-    state.turnId = response.turn?.id ?? null;
-    if (state.turnId) {
-      state.threadTurnIds.set(state.threadId, state.turnId);
-      callbacks.onRemoteSession({ remoteSessionId: state.threadId, remoteTurnId: state.turnId });
-      if (signal.aborted) abort();
-      else signal.addEventListener("abort", abort, { once: true });
-    }
+    state.turnId = response.turn.id;
+    state.threadTurnIds.set(state.threadId, state.turnId);
+    callbacks.onRemoteSession({ remoteSessionId: state.threadId, remoteTurnId: state.turnId });
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
     for (const message of state.bufferedNotifications) dispatch(message);
     state.bufferedNotifications.length = 0;
 
-    if (response.turn?.status && response.turn.status !== "inProgress") {
-      completeTurn(state, response.turn);
-    }
-
-    await Promise.race([state.completion, client.exitPromise]);
-    if (!state.completed) throw client.exitError;
+    state.finalTurn = await Promise.race([state.completion, client.exitPromise]);
+    if (!state.finalTurn) throw client.exitError;
     await interrupt;
     return state;
   } catch (error) {
@@ -550,7 +456,6 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     return state;
   } finally {
     signal.removeEventListener("abort", abort);
-    clearCompletionTimer(state);
     client.setNotificationHandler(previousHandler ?? null);
   }
 }
@@ -709,6 +614,23 @@ async function checkAvailability(cwd) {
   return { available: server.available, version: version.detail, detail: server.available ? version.detail : server.detail };
 }
 
+/** @param {import("./app-server-protocol").ConfigLayerSource} source */
+function formatConfigSource(source) {
+  const { type } = source;
+  switch (type) {
+    case "user": return source.profile ? "profile " + source.profile : "user config " + source.file;
+    case "project": return "project config " + source.dotCodexFolder;
+    case "system": return "system config " + source.file;
+    case "packagedDefaults": return "packaged defaults " + source.file;
+    case "sessionFlags": return "session flags";
+    case "enterpriseManaged": return "enterprise config " + source.name;
+    case "mdm": return "MDM " + source.domain + "/" + source.key;
+    case "legacyManagedConfigTomlFromFile": return "managed config " + source.file;
+    case "legacyManagedConfigTomlFromMdm": return "legacy MDM config";
+    default: return type;
+  }
+}
+
 async function checkAuth(cwd) {
   try {
     return await withAppServer(cwd, { env: externalEnv(), reuseExistingBroker: true }, async client => {
@@ -864,6 +786,7 @@ export const codex = {
   displayName: "Codex CLI",
   checkAvailability,
   checkAuth,
+  formatConfigSource,
   runTask: run,
   runReview: run,
   cancel,

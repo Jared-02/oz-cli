@@ -26,7 +26,7 @@ Some of these run against the instincts of a careful engineer, which is why they
 
 ## Facts about Codex
 
-The protocol's shapes come from the TypeScript types the Codex CLI generates: `npm run build` writes them to `plugins/oz/.generated/app-server-types/` (git-ignored) and type-checks against them. Its behavior comes from live runs. The PRD records behavior verified against `codex-cli 0.179.0` and marks a few points 需实测确认 ("to be verified live"), such as per-thread injection through `shell_environment_policy.set` (§5.6) and whether `item/tool/requestUserInput` arrives when `experimentalApi` is false (§5.2.3). Treat those as open: settle them with a live run, or leave them visibly unsettled, rather than coding a guess.
+The protocol's shapes come from the TypeScript types the Codex CLI generates. `npm run build` writes them to `plugins/oz/.generated/app-server-types/` (git-ignored) and type-checks against them. The PRD records behavior verified in live runs against `codex-cli 0.179.0`, including how questions arrive with `experimentalApi` off (§5.2.3) and how per-thread `OZ_DEPTH` merges with existing settings (§5.6). Leave unverified behavior visibly open until a live run settles it.
 
 Ask the user before running the real Codex CLI or app-server against a model. A live run spends their Codex quota, and a Codex agent with write access changes files in the directory it runs in. Generating types makes no model call, and the tests use the fake app-server in `tests/fake-codex-fixture.mjs`.
 

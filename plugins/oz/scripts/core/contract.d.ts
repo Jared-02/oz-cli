@@ -83,6 +83,7 @@ export interface TargetAdapter {
     detail: string;
     config?: Record<string, { value: unknown; source?: unknown }>;
   }>;
+  formatConfigSource?(source: unknown): string;
 
   runTask(request: AdapterTaskRequest, callbacks: AdapterCallbacks): Promise<AdapterTaskResult>;
   runReview?(request: AdapterReviewRequest, callbacks: AdapterCallbacks): Promise<AdapterReviewResult>;

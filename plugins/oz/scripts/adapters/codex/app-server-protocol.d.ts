@@ -19,6 +19,7 @@ import type {
   GetAccountResponse,
   ConfigReadParams,
   ConfigReadResponse,
+  ConfigLayerSource,
   ExternalAgentConfigImportParams,
   ExternalAgentConfigImportResponse,
   ReviewStartParams,
@@ -44,6 +45,7 @@ import type {
 
 export type {
   ServerRequest,
+  ConfigLayerSource,
   ClientInfo,
   InitializeCapabilities,
   InitializeParams,

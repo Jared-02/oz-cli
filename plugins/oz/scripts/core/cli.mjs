@@ -177,9 +177,10 @@ export async function main([command, ...args], registry) {
       data,
       text: data.map(row => [
         [row.target, row.detail, row.auth?.detail].filter(Boolean).join(" | "),
-        ...Object.entries(row.auth?.config ?? {}).map(([key, setting]) => {
-          const source = setting.source ? " from " + JSON.stringify(setting.source) : "";
-          return "- " + key + " = " + JSON.stringify(setting.value) + source;
+        ...Object.entries(row.auth?.config ?? {}).map(([key, { value, source }]) => {
+          const line = "- " + key + " = " + JSON.stringify(value);
+          if (source == null) return line;
+          return line + " from " + (find(row.target).formatConfigSource?.(source) ?? JSON.stringify(source));
         })
       ].join("\n")).join("\n"),
       exitCode: data.every(row => row.auth?.authenticated) ? 0 : 1

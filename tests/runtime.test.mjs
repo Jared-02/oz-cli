@@ -382,7 +382,7 @@ test("result keeps reasoning and full messages in verbose log only", () => {
 for (const [behavior, description] of [
   ["with-subagent", "waits for the main answer after a subagent finishes"],
   ["with-late-subagent-message", "keeps the main answer when a subagent speaks last"],
-  ["with-subagent-no-main-turn-completed", "infers completion after the subagent drains"]
+  ["with-subagent-early-completion", "handles main turn completion before the start reply"]
 ]) {
   test("direct capture " + description, () => {
     const { json } = fixture(behavior, { direct: true });
@@ -392,7 +392,6 @@ for (const [behavior, description] of [
     assert.match(log, /Starting subagent design-challenger via collaboration tool: wait/);
     assert.match(log, /Subagent design-challenger reasoning summary\n- Questioned the retry strategy/);
     assert.match(log, /Subagent design-challenger message\nThe design assumes retries/);
-    assert.equal(log.includes("Turn completion inferred"), behavior === "with-subagent-no-main-turn-completed");
   });
 }
 
@@ -422,7 +421,7 @@ test("broker starts lazily and is reused across review, adversarial review, run 
   assert.equal(state().appServerStarts, 1);
 });
 
-for (const behavior of ["with-subagent", "with-late-subagent-message", "with-subagent-no-main-turn-completed"]) {
+for (const behavior of ["with-subagent", "with-late-subagent-message", "with-subagent-early-completion"]) {
   test(`shared broker returns the main answer and logs subagent work (${behavior})`, () => {
     const { json, state } = fixture(behavior);
     json(...task, "first");
@@ -748,21 +747,32 @@ test("native review is ephemeral and names its scope, verbatim focus and network
   }
 });
 
-test("setup reports effective settings and their config layers without guessing absent origins", () => {
+test("setup renders readable config sources and preserves the original layers in JSON", () => {
   const config = {
     model: "future-model", model_reasoning_effort: "future-effort", approval_policy: "on-request",
     sandbox_mode: "workspace-write", approvals_reviewer: "auto_review"
   };
-  const source = { type: "user", file: "/home/test/.codex/config.toml", profile: null };
-  const { cli, json, state, cwd } = fixture({ config, origins: { model: { name: source, version: "v1" } } });
+  const user = { type: "user", file: "/home/test/.codex/config.toml", profile: null };
+  const origins = {
+    model: { name: user, version: "v1" },
+    model_reasoning_effort: { name: { ...user, profile: "work" }, version: "v2" },
+    approval_policy: { name: { type: "project", dotCodexFolder: "/workspace/.codex" }, version: "v3" },
+    approvals_reviewer: { name: { type: "sessionFlags" }, version: "v4" }
+  };
+  const { cli, json, state, cwd } = fixture({ config, origins });
   const [report] = json("setup");
   assert.deepEqual(state().lastConfigRead, { cwd, includeLayers: true });
-  for (const [key, value] of Object.entries(config)) assert.equal(report.auth.config[key].value, value);
-  assert.deepEqual(report.auth.config.model.source, source);
-  assert.equal(report.auth.config.sandbox_mode.source, undefined);
+  for (const [key, value] of Object.entries(config)) {
+    assert.equal(report.auth.config[key].value, value);
+    assert.deepEqual(report.auth.config[key].source, origins[key]?.name);
+  }
   const output = cli("setup").stdout;
-  assert.match(output, /future-model.*config\.toml/);
-  assert.match(output, /approvals_reviewer.*auto_review/);
+  assert.ok(output.includes("from user config " + user.file));
+  assert.match(output, /model_reasoning_effort = "future-effort" from profile work$/m);
+  assert.ok(output.includes("from project config /workspace/.codex"));
+  assert.match(output, /approvals_reviewer = "auto_review" from session flags$/m);
+  assert.match(output, /sandbox_mode = "workspace-write"$/m);
+  assert.doesNotMatch(output, /from \{/);
 });
 
 for (const [transport, connect] of [["direct", direct], ["broker", fixture]]) {
@@ -844,15 +854,37 @@ for (const [transport, connect] of [["direct", direct], ["broker", fixture]]) {
     assert.match(output, /Any notes\?/);
   });
 
-  test(transport + " async agentMessage questions appear once each alongside the main answer", () => {
+  test(transport + " waits for turn/completed after a final_answer question", async () => {
     const item = {
-      type: "agentMessage", id: "notice", delivery: "async", text: "Proceeding with defaults",
+      type: "agentMessage", id: "notice", delivery: "async", phase: "final_answer", text: "Proceeding with defaults",
       questions: [{ title: "Destination?", options: ["Here", "There"] }, { title: "Other details?", options: null }]
     };
-    const { json, cli } = connect({ events: ["item/started", "item/completed"].map(method => ({ method, params: { item } })) });
-    const job = json(...task, "ask");
-    const result = json("result", job.jobId);
-    assert.match(result.finalMessage, /Handled the requested task/);
+    const events = [
+      { method: "item/started", params: { item } },
+      { method: "item/completed", params: { item } },
+      { method: "item/completed", waitForFile: "continue", params: {
+        item: { type: "fileChange", id: "edit", status: "completed", changes: [{ path: "later.txt" }] }
+      } }
+    ];
+    const { json, cli, cwd, state } = connect({ events });
+    const { jobId } = json(...task, "--background", "ask");
+    let pending;
+    try {
+      await waitFor(() => readJob(jobId).pendingQuestions.length === 2);
+      // Keep the turn open beyond the former 250 ms inference timer.
+      pending = json("status", jobId, "--wait", "--timeout-ms", "400");
+    } finally {
+      fs.writeFileSync(path.join(cwd, "continue"), "");
+    }
+    const finished = json("status", jobId, "--wait", "--timeout-ms", "5000");
+    assert.equal(Boolean(loadBrokerSession(cwd)), transport === "broker");
+    assert.equal(pending.status, "running");
+    assert.equal(pending.waitTimedOut, true);
+    assert.equal(finished.status, "completed");
+    const result = json("result", jobId);
+    assert.deepEqual(result.touchedFiles, ["later.txt"]);
+    assert.equal(result.finalMessage, "Handled the requested task.\nTask prompt accepted.");
+    assert.equal(state().lastInterrupt, null);
     assert.equal(result.pendingQuestions.length, 2);
     assert.equal(result.pendingQuestions[0].delivery, "async");
     assert.equal(result.pendingQuestions[0].question, "Destination?");
@@ -860,7 +892,7 @@ for (const [transport, connect] of [["direct", direct], ["broker", fixture]]) {
       { label: "Here", description: null }, { label: "There", description: null }
     ]);
     assert.equal(result.pendingQuestions[1].options, null);
-    assert.match(cli("result", job.jobId).stdout, /Destination\?[\s\S]*There[\s\S]*Other details\?/);
+    assert.match(cli("result", jobId).stdout, /Destination\?[\s\S]*There[\s\S]*Other details\?/);
   });
 
   test(transport + " auto-review preserves denied, timedOut and aborted events and logs warnings only", () => {

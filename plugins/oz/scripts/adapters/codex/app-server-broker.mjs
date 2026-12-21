@@ -172,10 +172,12 @@ async function serve(cwd, endpoint, pidFile) {
       }
       if (method === "turn/start" || method === "review/start") {
         const threadId = result.reviewThreadId ?? params.threadId;
-        if (connected) threads.set(threadId, { socket });
-        if (result.turn.status === "inProgress") {
-          if (connected) turns.set(result.turn.id, { socket, threadId });
-          else if (!stopping) interrupt(threadId, result.turn.id);
+        if (connected) {
+          // Route turn/completed even if the reply already reports a terminal status.
+          threads.set(threadId, { socket });
+          turns.set(result.turn.id, { socket, threadId });
+        } else if (!stopping && result.turn.status === "inProgress") {
+          interrupt(threadId, result.turn.id);
         }
       }
       if (connected) send(socket, { id, result });

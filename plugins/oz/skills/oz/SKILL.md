@@ -61,7 +61,7 @@ Listings cover the current host session. Outside a host session they cover jobs 
 
 Codex can reconsider a denied action and try alternatives within the same turn. Its final answer may identify a remaining blocker. You decide whether you can resolve it or need to ask the user. Relay only what the user actually approved with `oz run --target codex --resume <job-id> "what was approved and why"`. The auto reviewer judges again and cannot tell whether the approval came from the user.
 
-For a pending question, resume the job with the answer as the new prompt. Synchronous questions are deferred until the turn ends, so the agent may already have continued with assumptions.
+Codex keeps working after asking a question. By the time you receive it in the turn's result, Codex may have acted on assumptions. Resume the job with the answer as the new prompt.
 
 ### Failure kinds
 

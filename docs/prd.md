@@ -460,6 +460,7 @@ interface TargetAdapter {
     detail: string;
     config?: Record<string, { value: unknown; source?: unknown }>; // 供 setup 展示生效配置及其来源层
   }>;
+  formatConfigSource?(source: unknown): string; // 可选：把目标 CLI 的配置来源层渲染为可读文本；未实现时 setup 输出原始 JSON
 
   runTask(request: AdapterTaskRequest, callbacks: AdapterCallbacks): Promise<AdapterTaskResult>;
   runReview?(request: AdapterReviewRequest, callbacks: AdapterCallbacks): Promise<AdapterReviewResult>;

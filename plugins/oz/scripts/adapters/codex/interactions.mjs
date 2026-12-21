@@ -46,7 +46,7 @@ function requestSummary(method, params) {
  */
 export function serverReply(message, callbacks) {
   const { method, id, params } = message;
-  // B6 live probe: does this experimental request arrive with experimentalApi=false?
+  // With experimentalApi off, Codex 0.179.0 sent questions as async agentMessage items.
   if (method === "item/tool/requestUserInput") {
     const answers = Object.fromEntries(params.questions.map(q => {
       callbacks?.onQuestion({
