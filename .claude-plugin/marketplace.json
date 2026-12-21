@@ -1,21 +1,18 @@
 {
-  "name": "openai-codex",
+  "name": "oz",
   "owner": {
-    "name": "OpenAI"
+    "name": "oz-cli"
   },
   "metadata": {
-    "description": "Codex plugins to use in Claude Code for delegation and code review.",
-    "version": "1.0.6"
+    "description": "Delegate tasks to external coding agents and manage their sessions.",
+    "version": "0.1.0"
   },
   "plugins": [
     {
-      "name": "codex",
-      "description": "Use Codex from Claude Code to review code or delegate tasks.",
-      "version": "1.0.6",
-      "author": {
-        "name": "OpenAI"
-      },
-      "source": "./plugins/codex"
+      "name": "oz",
+      "description": "Delegate tasks to external coding agents and manage their sessions.",
+      "version": "0.1.0",
+      "source": "./plugins/oz"
     }
   ]
 }

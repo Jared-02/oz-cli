@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Modified for oz.
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -39,7 +40,7 @@ const TARGETS = [
     ]
   },
   {
-    file: "plugins/codex/.claude-plugin/plugin.json",
+    file: "plugins/oz/.claude-plugin/plugin.json",
     values: [
       {
         label: "version",
@@ -62,7 +63,7 @@ const TARGETS = [
         }
       },
       {
-        label: "plugins[codex].version",
+        label: "plugins[oz].version",
         get: (json) => findMarketplacePlugin(json).version,
         set: (json, version) => {
           findMarketplacePlugin(json).version = version;
@@ -132,8 +133,8 @@ function requireObject(value, label) {
 }
 
 function findMarketplacePlugin(json) {
-  const plugin = json.plugins?.find((entry) => entry?.name === "codex");
-  requireObject(plugin, ".claude-plugin/marketplace.json plugins[codex]");
+  const plugin = json.plugins?.find((entry) => entry?.name === "oz");
+  requireObject(plugin, ".claude-plugin/marketplace.json plugins[oz]");
   return plugin;
 }
 

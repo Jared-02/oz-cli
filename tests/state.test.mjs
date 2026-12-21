@@ -1,105 +1,354 @@
+// Modified for oz.
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as sleep } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
+import { initGitRepo, makeTempDir } from "./helpers.mjs";
+import { stub } from "./stub.mjs";
+import { main } from "../plugins/oz/scripts/core/cli.mjs";
+import { cancel, checkOrphan } from "../plugins/oz/scripts/core/jobs.mjs";
+import { home, listJobs, readJob, save, sessionKey } from "../plugins/oz/scripts/core/store.mjs";
 
-import { makeTempDir } from "./helpers.mjs";
-import { resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/codex/scripts/lib/state.mjs";
-
-test("resolveStateDir uses a temp-backed per-workspace directory", () => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-
-  assert.equal(stateDir.startsWith(os.tmpdir()), true);
-  assert.match(path.basename(stateDir), /.+-[a-f0-9]{16}$/);
-  assert.match(stateDir, new RegExp(`^${os.tmpdir().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+let cwd;
+test.beforeEach(() => {
+  cwd = makeTempDir();
+  process.env.OZ_HOME = makeTempDir();
+  process.env.XDG_CONFIG_HOME = process.env.APPDATA = makeTempDir();
 });
 
-test("resolveStateDir uses CLAUDE_PLUGIN_DATA when it is provided", () => {
-  const workspace = makeTempDir();
-  const pluginDataDir = makeTempDir();
-  const previousPluginDataDir = process.env.CLAUDE_PLUGIN_DATA;
-  process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
+const run = ["run", "--target", "stub"];
+function cli(...args) {
+  return main([...args, "--cwd", cwd], [stub]);
+}
 
-  try {
-    const stateDir = resolveStateDir(workspace);
+function write(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value));
+}
 
-    assert.equal(stateDir.startsWith(path.join(pluginDataDir, "state")), true);
-    assert.match(path.basename(stateDir), /.+-[a-f0-9]{16}$/);
-    assert.match(
-      stateDir,
-      new RegExp(`^${path.join(pluginDataDir, "state").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`)
-    );
-  } finally {
-    if (previousPluginDataDir == null) {
-      delete process.env.CLAUDE_PLUGIN_DATA;
-    } else {
-      process.env.CLAUDE_PLUGIN_DATA = previousPluginDataDir;
-    }
+async function contenders(t, ...inputs) {
+  const children = inputs.map(args => {
+    const child = fork(new URL("./stub.mjs", import.meta.url), args, { cwd, silent: true, execArgv: [] });
+    t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill("SIGKILL"); });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", data => stdout += data);
+    child.stderr.on("data", data => stderr += data);
+    const done = once(child, "close").then(([code]) => ({ code, stdout, stderr }));
+    return { child, ready: once(child, "message"), done };
+  });
+  await Promise.all(children.map(child => child.ready));
+  for (const { child } of children) child.send("start");
+  return children;
+}
+
+async function running() {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const job = listJobs().find(row => row.status === "running" && row.remoteTurnId);
+    if (job) return job;
+    await sleep(20);
+  }
+  assert.fail("No running job with a remote session");
+}
+
+test("global storage honors OZ_HOME and the platform data directory", () => {
+  const root = makeTempDir();
+  assert.equal(home(), process.env.OZ_HOME);
+  delete process.env.OZ_HOME;
+  process.env.XDG_DATA_HOME = process.env.LOCALAPPDATA = root;
+  assert.equal(home(), path.join(root, "oz"));
+});
+
+test("five concurrent CLI processes keep five complete records and logs", async t => {
+  const children = await contenders(t, ...Array.from({ length: 5 }, () => [...run, "overlap"]));
+  for (const { done } of children) {
+    const result = await done;
+    assert.equal(result.code, 0, result.stderr);
+  }
+  const jobs = listJobs();
+  assert.equal(jobs.length, 5);
+  for (const job of jobs) {
+    assert.match(job.id, /^job-[0-9a-f]{8}$/);
+    assert.equal(job.status, "completed");
+    assert.equal(job.request.prompt, "overlap");
+    assert.equal(job.output.finalMessage, "Task finished");
+    assert.match(fs.readFileSync(job.logFile, "utf8"), /log-only detail/);
+  }
+  assert.deepEqual(fs.readdirSync(path.join(home(), "locks")), []);
+});
+
+test("malformed job files surface and temp files are ignored", () => {
+  const dir = path.join(home(), "jobs");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "job-12345678.json.partial.tmp"), "{");
+  assert.deepEqual(listJobs(), []);
+  fs.writeFileSync(path.join(dir, "job-12345678.json"), "{");
+  assert.throws(listJobs, SyntaxError);
+});
+
+test("retention prunes terminal jobs with their logs and keeps running and queued jobs", async () => {
+  write(path.join(cwd, ".oz.json"), { retention: 1 });
+  const jobs = [];
+  for (const status of ["running", "queued", "completed"]) {
+    const { data } = await cli(...run, status);
+    const job = readJob(data.jobId);
+    job.status = status;
+    job.pid = status === "completed" ? null : process.pid;
+    save(job);
+    jobs.push(job);
+  }
+  await cli(...run, "latest");
+  assert.equal(listJobs().length, 3);
+  for (const job of jobs) {
+    assert.equal(fs.existsSync(job.logFile), job.status !== "completed");
+    assert.equal(fs.existsSync(job.logFile.replace(/\.log$/, ".events.ndjson")), job.status !== "completed");
+    assert.equal(listJobs().some(row => row.id === job.id), job.status !== "completed");
   }
 });
 
-test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", () => {
-  const workspace = makeTempDir();
-  const stateFile = resolveStateFile(workspace);
-  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+test("status prioritizes active jobs and caps the list at ten or --limit", async () => {
+  const { data } = await cli(...run, "oldest");
+  const oldest = readJob(data.jobId);
+  save({ ...oldest, status: "running", pid: process.pid });
+  let latest;
+  for (let i = 0; i < 11; i++) latest = (await cli(...run, "finished")).data;
+  assert.equal((await cli("status")).data.length, 10);
+  assert.deepEqual((await cli("status", "--limit", "2")).data.map(row => row.jobId), [oldest.id, latest.jobId]);
+});
 
-  const jobs = Array.from({ length: 51 }, (_, index) => {
-    const jobId = `job-${index}`;
-    const updatedAt = new Date(Date.UTC(2026, 0, 1, 0, index, 0)).toISOString();
-    const logFile = resolveJobLogFile(workspace, jobId);
-    const jobFile = resolveJobFile(workspace, jobId);
-    fs.writeFileSync(logFile, `log ${jobId}\n`, "utf8");
-    fs.writeFileSync(jobFile, JSON.stringify({ id: jobId, status: "completed" }, null, 2), "utf8");
-    return {
-      id: jobId,
-      status: "completed",
-      logFile,
-      updatedAt,
-      createdAt: updatedAt
-    };
+test("a live queued worker and a newly handed-off PID survive stale orphan checks", async () => {
+  const { data } = await cli(...run, "slow");
+  const job = readJob(data.jobId);
+  Object.assign(job, { status: "queued", pid: process.pid, createdAt: "2000-01-01T00:00:00.000Z" });
+  save(job);
+  assert.equal(checkOrphan({ ...job, pid: 2147483647 }).status, "queued");
+  assert.equal((await cli("status", job.id)).data.status, "queued");
+});
+
+for (const command of ["sessions", "status", "result"]) {
+  test(`${command} detects dead owners and preserves orphaned terminal state`, async t => {
+    const [{ child, done }] = await contenders(t, [...run, "hold"]);
+    const job = await running();
+    child.kill("SIGKILL");
+    await done;
+    const response = await cli(command);
+    if (command === "status") assert.match(response.text, /orphaned/);
+    const orphan = readJob(job.id);
+    assert.equal(orphan.status, "failed");
+    assert.equal(orphan.failureKind, "orphaned");
+    assert.equal(orphan.pid, null);
+    assert.match(orphan.output.rendered, /orphaned/);
+    assert.equal((await cli("status", job.id)).data.failureKind, "orphaned");
   });
+}
 
-  fs.writeFileSync(
-    stateFile,
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
+test("simultaneous stale lock reclaim admits exactly one resume", async t => {
+  const id = randomUUID();
+  const lock = path.join(home(), "locks", sessionKey("stub", id) + ".lock");
+  write(lock, 2147483647);
+  write(lock.replace(/\.lock$/, ".reap.lock"), 2147483647);
+  const args = [...run, "--resume", id, "hold"];
+  const children = await contenders(t, args, args);
+  const job = await running();
+  const loser = children.find(({ child }) => child.pid !== job.pid);
+  const result = await loser.done;
+  assert.equal(result.code, 1, result.stderr);
+  assert.match(JSON.parse(result.stdout).errorMessage, /is in use/);
+  assert.equal(Number(fs.readFileSync(lock)), job.pid);
+  assert.equal((await cli("cancel", job.id)).data.status, "cancelled");
+  assert.deepEqual(fs.readdirSync(path.dirname(lock)), []);
+});
 
-  saveState(workspace, {
-    version: 1,
-    config: { stopReviewGate: false },
-    jobs
-  });
+test("fresh and resumed jobs exclude competing job, UUID and resume-last attempts", async t => {
+  const [owner] = await contenders(t, [...run, "hold"]);
+  const job = await running();
+  for (const args of [["--resume", job.id], ["--resume", job.remoteSessionId], ["--resume-last"]]) {
+    const result = await cli(...run, ...args, "overlap");
+    assert.equal(result.exitCode, 1);
+    assert.ok(result.data.errorMessage.includes("PID " + job.pid));
+    assert.match(result.data.errorMessage, /oz status.*--fresh/);
+  }
+  assert.equal((await cli("cancel")).data.status, "cancelled");
+  await owner.done;
+  const [resuming] = await contenders(t, [...run, "--resume", job.id, "hold"]);
+  const resumed = await running();
+  assert.equal(resumed.remoteSessionId, job.remoteSessionId);
+  assert.match((await cli(...run, "--resume", job.id, "overlap")).data.errorMessage, /is in use/);
+  await cli("cancel", resumed.id);
+  await resuming.done;
+});
 
-  const prunedJobFile = resolveJobFile(workspace, "job-0");
-  const prunedLogFile = resolveJobLogFile(workspace, "job-0");
-  const retainedJobFile = resolveJobFile(workspace, "job-50");
-  const retainedLogFile = resolveJobLogFile(workspace, "job-50");
-  const jobsDir = path.dirname(prunedJobFile);
+test("cancel uses the adapter fallback only after a dead owner left no terminal state", async t => {
+  const [{ child, done }] = await contenders(t, [...run, "hold"]);
+  const job = await running();
+  child.kill("SIGKILL");
+  await done;
+  await cli("cancel", job.id);
+  assert.equal(readJob(job.id).status, "cancelled");
+  assert.match(fs.readFileSync(job.logFile, "utf8"), /fallback called/);
+});
 
-  assert.equal(fs.existsSync(retainedJobFile), true);
-  assert.equal(fs.existsSync(retainedLogFile), true);
+test("cancel escalates a stuck owner and invokes fallback only after its exit", async t => {
+  const [{ child, done }] = await contenders(t, [...run, "ignore abort"]);
+  const job = await running();
+  const adapter = { ...stub, async cancel(snapshot) {
+    assert.equal(snapshot.pid, child.pid);
+    assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
+    return stub.cancel(snapshot);
+  } };
+  const result = await cancel(job, adapter, 100);
+  await done;
+  assert.equal(result.status, "cancelled");
+  assert.match(fs.readFileSync(job.logFile, "utf8"), /fallback called/);
+  assert.equal((await cli(...run, "--resume", job.id, "try again")).data.status, "completed");
+});
 
-  const savedState = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-  assert.equal(savedState.jobs.length, 50);
-  assert.deepEqual(
-    savedState.jobs.map((job) => job.id),
-    Array.from({ length: 50 }, (_, index) => `job-${50 - index}`)
-  );
-  assert.deepEqual(
-    fs.readdirSync(jobsDir).sort(),
-    Array.from({ length: 50 }, (_, index) => `job-${index + 1}`)
-      .flatMap((jobId) => [`${jobId}.json`, `${jobId}.log`])
-      .sort()
-  );
+test("injected adapter handles run, adversarial review, sessions, status, result and resume", async () => {
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "sample.txt"), "example content");
+  const initial = await cli(...run, "first");
+  assert.equal(initial.data.status, "completed");
+  assert.equal(initial.data.resumeCommand, "stub reopen " + initial.data.remoteSessionId);
+  const review = ["review", "--target", "stub"];
+  await assert.rejects(cli(...review), /--adversarial/);
+  const reviewed = await cli(...review, "--adversarial", "coverage");
+  const record = readJob(reviewed.data.jobId);
+  assert.equal(record.mode, "readonly");
+  assert.match(record.request.prompt, /example content/);
+  assert.match(record.request.prompt, /coverage/);
+  assert.doesNotMatch(record.request.prompt, /Codex/);
+  assert.ok(record.request.outputSchema.properties.verdict);
+  assert.equal((await cli("sessions")).text.split("\n").length, 2);
+  assert.match((await cli("sessions", "--limit", "1")).text, /^job-[a-f0-9]+ \| stub \| completed \| .* \| Review finished$/);
+  assert.equal((await cli("status", record.id)).data.status, "completed");
+  const result = await cli("result", record.id);
+  assert.equal(result.text, record.output.rendered);
+  assert.doesNotMatch(result.text, /log-only detail/);
+  assert.match((await cli("result", record.id, "--verbose")).text, /log-only detail/);
+  const resumed = await cli(...run, "--resume", record.id, "fix");
+  assert.equal(resumed.data.remoteSessionId, record.remoteSessionId);
+  assert.equal(resumed.data.mode, "readonly");
+});
+
+test("resume inherits latest settings including nulls and cwd across workspaces", async () => {
+  const worktree = makeTempDir();
+  const first = await main([...run, "--cwd", worktree, "--mode", "readonly", "--network", "off",
+    "--add-dir", "one", "--add-dir=two", "--model", "v1", "initial"], [stub]);
+  const second = await main([...run, "--resume", first.data.jobId, "--model", "v2", "next"], [stub]);
+  assert.equal(second.data.remoteSessionId, first.data.remoteSessionId);
+  write(path.join(worktree, ".oz.json"), { targets: { stub: { effort: "new-default" } } });
+  const third = await main([...run, "--resume", first.data.jobId, "continue"], [stub]);
+  const job = readJob(third.data.jobId);
+  assert.equal(job.workspaceRoot, worktree);
+  assert.equal(job.cwd, worktree);
+  assert.equal(job.mode, "readonly");
+  assert.deepEqual(job.addDirs, ["one", "two"].map(dir => path.join(worktree, dir)));
+  assert.equal(job.network, "off");
+  assert.equal(job.model, "v2");
+  assert.equal(job.effort, null);
+  const override = await cli(...run, "--resume", job.remoteSessionId, "--add-dir", "other", "--mode", "native", "edit");
+  assert.equal(override.data.network, "native");
+  const changed = await cli(...run, "--resume-last", "--mode", "auto", "new mode");
+  assert.equal(changed.data.network, "on");
+  const explicit = await cli(...run, "--resume-last", "--mode", "native", "--network", "off", "edit");
+  assert.equal(explicit.data.network, "off");
+  assert.equal(readJob(override.data.jobId).cwd, cwd);
+  assert.deepEqual(readJob(override.data.jobId).addDirs, [path.join(cwd, "other")]);
+});
+
+test("target and resume syntax are explicit and an unknown UUID is resumable", async () => {
+  await assert.rejects(cli("cancel", "--all"), /Unknown option/);
+  for (const verb of ["run", "review"]) await assert.rejects(cli(verb), /--target/);
+  await assert.rejects(cli("run", "--target", "unknown"), /Unknown target/);
+  for (const value of ["continue", "job-one", "job-1234567z", "../../foo", "not-a-uuid"]) {
+    await assert.rejects(cli(...run, "--resume", value, "go"), /job ID or UUID/);
+  }
+  await assert.rejects(cli(...run, "--resume-last", "--fresh", "go"), /mutually exclusive/);
+  await assert.rejects(cli(...run, "--resume", randomUUID(), "--resume-last", "go"), /mutually exclusive/);
+  const id = randomUUID();
+  const result = await cli(...run, "--resume", id, "go");
+  assert.equal(result.data.remoteSessionId, id);
+  assert.equal(result.data.mode, "auto");
+});
+
+test("config layers, full exception and exact explicit aliases", async () => {
+  const user = path.join(process.env.XDG_CONFIG_HOME, "oz", "config.json");
+  const project = path.join(cwd, ".oz.json");
+  write(user, { targets: { stub: { model: "user", mode: "native", effort: "user", aliases: { short: "large" } } } });
+  write(project, { targets: { stub: { model: "short", mode: "full", aliases: { beta: "beta-1" } } } });
+  const first = (await cli(...run, "a")).data;
+  assert.equal(first.mode, "native");
+  assert.equal(first.network, "native");
+  assert.equal(first.model, "short");
+  assert.equal(first.effort, "user");
+  for (const [name, resolved] of [["short", "large"], ["Short", "Short"], ["beta", "beta-1"], ["a=b", "a=b"]]) {
+    const row = (await cli(...run, "--mode", "full", "--model=" + name, "--effort", "custom", "go")).data;
+    assert.equal(row.mode, "full");
+    assert.equal(row.model, resolved);
+    assert.equal(row.effort, "custom");
+  }
+  write(user, { targets: { stub: { mode: "full" } } });
+  assert.equal((await cli(...run, "go")).data.mode, "full");
+  write(user, {});
+  assert.equal((await cli(...run, "go")).data.mode, "auto");
+  await assert.rejects(cli(...run, "--mode", "bad", "go"), /mode/);
+  await assert.rejects(cli(...run, "--network", "bad", "go"), /network/);
+});
+
+test("depth_limit precedes adapter calls, with environment above config", async () => {
+  const adapter = { ...stub, checkAvailability() { throw new Error("adapter was called"); } };
+  const invoke = () => main([...run, "--cwd", cwd, "test"], [adapter]);
+  process.env.OZ_DEPTH = "2";
+  try {
+    assert.equal((await invoke()).data.failureKind, "depth_limit");
+    write(path.join(cwd, ".oz.json"), { maxDepth: 3 });
+    assert.equal((await invoke()).data.errorMessage, "adapter was called");
+    process.env.OZ_MAX_DEPTH = "1";
+    const blocked = await invoke();
+    assert.equal(blocked.data.failureKind, "depth_limit");
+    assert.equal(blocked.exitCode, 1);
+    assert.equal(listJobs().length, 1);
+  } finally {
+    delete process.env.OZ_DEPTH;
+    delete process.env.OZ_MAX_DEPTH;
+  }
+});
+
+test("host filters isolate nested and null sessions while --all and direct IDs span roots", async () => {
+  Object.assign(process.env, { OZ_HOST: "host", OZ_HOST_SESSION_ID: "outer", OZ_TRANSCRIPT_PATH: "transcript" });
+  let env;
+  const adapter = { ...stub, runTask(request, callbacks) {
+    env = request.env;
+    return stub.runTask(request, callbacks);
+  } };
+  const outer = await main([...run, "--cwd", cwd, "outer"], [adapter]);
+  for (const key of ["OZ_HOST", "OZ_HOST_SESSION_ID", "OZ_TRANSCRIPT_PATH"]) {
+    assert.equal(env[key], undefined);
+    delete process.env[key];
+  }
+  assert.equal(env.OZ_DEPTH, "1");
+  const nested = await cli(...run, "nested");
+  await main([...run, "--cwd", makeTempDir(), "other root"], [stub]);
+  await cli(...run, "--host-session", "second", "other host");
+  assert.deepEqual((await cli("sessions")).data.map(row => row.jobId), [nested.data.jobId]);
+  assert.equal((await cli("status", "--all")).data.length, 4);
+  assert.equal((await cli("result", outer.data.jobId)).data.finalMessage, "Task finished");
+  const scoped = ["--host-session", "outer"];
+  assert.deepEqual((await main(["status", ...scoped], [stub])).data.map(row => row.jobId), [outer.data.jobId]);
+  assert.equal((await cli(...run, ...scoped, "--resume-last", "again")).data.remoteSessionId, outer.data.remoteSessionId);
+  assert.equal((await cli(...run, "--resume-last", "again")).data.remoteSessionId, nested.data.remoteSessionId);
+});
+
+test("cancel and orphan checks leave a terminal write by the exiting owner intact", async () => {
+  const { data } = await cli(...run, "done");
+  const original = readJob(data.jobId);
+  const stale = { ...original, status: "running", pid: 2147483647, output: null };
+  assert.deepEqual(checkOrphan(stale), original);
+  const result = await cli("cancel", data.jobId);
+  assert.equal(result.data.status, "completed");
+  assert.deepEqual(readJob(data.jobId), original);
+  assert.doesNotMatch(fs.readFileSync(original.logFile, "utf8"), /fallback called/);
 });

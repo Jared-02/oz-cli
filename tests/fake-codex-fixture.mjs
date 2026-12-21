@@ -1,3 +1,4 @@
+// Modified for oz.
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -12,10 +13,12 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const readline = require("node:readline");
+const { setTimeout: sleep } = require("node:timers/promises");
 
 	const STATE_PATH = ${JSON.stringify(statePath)};
 	const BEHAVIOR = ${JSON.stringify(behavior)};
-	const interruptibleTurns = new Map();
+const scenario = typeof BEHAVIOR === "object" ? BEHAVIOR : {};
+const interruptibleTurns = new Map();
 
 	function loadState() {
 	  if (!fs.existsSync(STATE_PATH)) {
@@ -25,7 +28,9 @@ const readline = require("node:readline");
 	}
 
 function saveState(state) {
-  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
+  const temp = STATE_PATH + "." + process.pid;
+  fs.writeFileSync(temp, JSON.stringify(state, null, 2));
+  fs.renameSync(temp, STATE_PATH);
 }
 
 function requiresExperimental(field, message, state) {
@@ -84,6 +89,7 @@ function buildAccountReadResult() {
 }
 
 function buildConfigReadResult() {
+  if (scenario.config) return { config: scenario.config, origins: scenario.origins ?? {} };
   switch (BEHAVIOR) {
     case "provider-no-auth":
       return {
@@ -232,19 +238,55 @@ function structuredReviewPayload(prompt) {
   });
 }
 
-function taskPayload(prompt, resume) {
-  if (prompt.includes("<task>") && prompt.includes("Only review the work from the previous Claude turn.")) {
-    if (BEHAVIOR === "adversarial-clean") {
-      return "ALLOW: No blocking issues found in the previous turn.";
-    }
-    return "BLOCK: Missing empty-state guard in src/app.js:4-6.";
-  }
-
-  if (resume || prompt.includes("Continue from the current thread state") || prompt.includes("follow up")) {
+function taskPayload(prompt) {
+  if (prompt.includes("follow up")) {
     return "Resumed the prior run.\\nFollow-up prompt accepted.";
   }
 
   return "Handled the requested task.\\nTask prompt accepted.";
+}
+
+// Hold the turn open until every server-initiated request receives a reply.
+let pendingReplies;
+let finishTurn;
+async function scriptedTurn(state, threadId, turnId, payload) {
+  send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+  for (const { method, params, waitForFile } of scenario.events ?? []) {
+    while (waitForFile && !fs.existsSync(waitForFile)) await sleep(10, null, { ref: false });
+    send({ method, params: params.thread || params.turn ? params : { threadId, turnId, ...params } });
+  }
+  if (scenario.exit) {
+    fs.writeSync(2, "early stderr " + "x".repeat(5000) + "fixture stderr tail\\n");
+    if (scenario.exit === "stdout") {
+      process.on("SIGTERM", () => {});
+      setInterval(() => {}, 1000);
+      fs.closeSync(1);
+      return;
+    }
+    process.exit(23);
+  }
+  finishTurn = () => {
+    if (!scenario.error) {
+      send({ method: "item/completed", params: { threadId, turnId,
+        item: { type: "agentMessage", id: "answer", text: payload, phase: "final_answer" }
+      } });
+    }
+    const turn = buildTurn(turnId, scenario.error ? "failed" : "completed", scenario.error);
+    send({ method: "turn/completed", params: { threadId, turn } });
+  };
+  if (!scenario.requests?.length) return finishTurn();
+  state.serverRequests = scenario.requests.map(({ method, params }, index) => ({
+    id: index % 2 ? "request-" + index : index,
+    method,
+    params: method.startsWith("item/") || method.startsWith("mcpServer/") ? { threadId, turnId, ...params } : params
+  }));
+  state.replies = [];
+  saveState(state);
+  pendingReplies = new Set(state.serverRequests.map(request => request.id));
+  for (const request of state.serverRequests) send(request);
+  setTimeout(() => {
+    if (pendingReplies.size) throw new Error("Unanswered requests " + [...pendingReplies].join(", "));
+  }, 3000).unref();
 }
 
 const args = process.argv.slice(2);
@@ -270,12 +312,16 @@ if (args[0] === "login") {
 if (args[0] !== "app-server") {
   process.exit(1);
 }
+fs.appendFileSync(STATE_PATH + ".pids", process.pid + "\\n");
 const bootState = loadState();
+bootState.env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  ["OZ_HOST", "OZ_HOST_SESSION_ID", "OZ_TRANSCRIPT_PATH", "OZ_DEPTH"].includes(key)));
+
 bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
 saveState(bootState);
 
 const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", (line) => {
+rl.on("line", async (line) => {
   if (!line.trim()) {
     return;
   }
@@ -283,9 +329,18 @@ rl.on("line", (line) => {
   const message = JSON.parse(line);
   const state = loadState();
 
+  if (message.method === undefined && pendingReplies) {
+    if (!pendingReplies.delete(message.id)) throw new Error("Unexpected response " + message.id);
+    state.replies.push(message);
+    saveState(state);
+    if (!pendingReplies.size) finishTurn();
+    return;
+  }
+
   try {
     switch (message.method) {
       case "initialize":
+        state.clientInfo = message.params.clientInfo;
         state.capabilities = message.params.capabilities || null;
         saveState(state);
         send({ id: message.id, result: { userAgent: "fake-codex-app-server" } });
@@ -299,6 +354,8 @@ rl.on("line", (line) => {
         break;
 
       case "config/read":
+        state.lastConfigRead = message.params;
+        saveState(state);
         if (BEHAVIOR === "config-read-fails") {
           throw new Error("config/read failed for cwd");
         }
@@ -306,6 +363,7 @@ rl.on("line", (line) => {
         break;
 
       case "thread/start": {
+        state.lastThreadStart = message.params;
         if (BEHAVIOR === "auth-run-fails") {
           throw new Error("authentication expired; run codex login");
         }
@@ -313,7 +371,7 @@ rl.on("line", (line) => {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: scenario.sandbox ?? { type: "readOnly", networkAccess: false }, reasoningEffort: null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
         break;
       }
@@ -341,13 +399,14 @@ rl.on("line", (line) => {
       }
 
       case "thread/resume": {
+        state.lastThreadResume = message.params;
         if (requiresExperimental("persistExtendedHistory", message, state) || requiresExperimental("persistFullHistory", message, state)) {
           throw new Error("thread/resume.persistFullHistory requires experimentalApi capability");
         }
         const thread = ensureThread(state, message.params.threadId);
         thread.updatedAt = now();
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: scenario.sandbox ?? { type: "readOnly", networkAccess: false }, reasoningEffort: null } });
         break;
       }
 
@@ -405,6 +464,7 @@ rl.on("line", (line) => {
       }
 
       case "review/start": {
+        state.lastReviewStart = message.params;
         const thread = ensureThread(state, message.params.threadId);
         let reviewThread = thread;
         if (message.params.delivery === "detached") {
@@ -444,32 +504,37 @@ rl.on("line", (line) => {
           .join("\\n");
         const turnId = nextTurnId(state);
         thread.updatedAt = now();
-	        state.lastTurnStart = {
-	          threadId: message.params.threadId,
-	          turnId,
-	          model: message.params.model ?? null,
-	          effort: message.params.effort ?? null,
-	          prompt
-	        };
-	        saveState(state);
-	        send({ id: message.id, result: { turn: buildTurn(turnId) } });
+        state.lastTurnStart = { ...message.params, pid: process.pid, turnId, prompt };
+        saveState(state);
+        const earlyCompletion = BEHAVIOR === "with-subagent-early-completion";
+        if (!earlyCompletion) send({ id: message.id, result: { turn: buildTurn(turnId) } });
 
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
           ? structuredReviewPayload(prompt)
-          : taskPayload(prompt, thread.name && thread.name.startsWith("Codex Companion Task") && prompt.includes("Continue from the current thread state"));
+          : taskPayload(prompt);
 
-        if (
-          BEHAVIOR === "with-subagent" ||
-          BEHAVIOR === "with-late-subagent-message" ||
-          BEHAVIOR === "with-subagent-no-main-turn-completed"
-        ) {
+        if (scenario.lateEvents && state.interrupts?.length) {
+          const previous = state.interrupts.find(entry => entry.threadId === thread.id);
+          send({ method: "item/completed", params: { threadId: thread.id, turnId: previous.turnId,
+            item: { type: "agentMessage", text: "stale message" } } });
+          send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(previous.turnId, "interrupted") } });
+          emitTurnCompleted(thread.id, turnId, []);
+          break;
+        }
+
+        if (scenario.events || scenario.requests || scenario.error || scenario.exit) {
+          await scriptedTurn(state, thread.id, turnId, payload);
+          break;
+        }
+
+        if (BEHAVIOR === "with-subagent" || BEHAVIOR === "with-late-subagent-message" || earlyCompletion) {
           const subThread = nextThread(state, thread.cwd, true);
           const subThreadRecord = ensureThread(state, subThread.id);
           subThreadRecord.name = "design-challenger";
           saveState(state);
           const subTurnId = nextTurnId(state);
 
-          send({ method: "thread/started", params: { thread: { ...buildThread(subThreadRecord), name: "design-challenger", agentNickname: "design-challenger" } } });
+          send({ method: "thread/started", params: { thread: { ...buildThread(subThreadRecord), parentThreadId: thread.id, name: "design-challenger", agentNickname: "design-challenger" } } });
           send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
           send({
             method: "item/started",
@@ -561,9 +626,9 @@ rl.on("line", (line) => {
               }
             });
           }
-          if (BEHAVIOR !== "with-subagent-no-main-turn-completed") {
-            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
-          }
+          const turn = buildTurn(turnId, "completed");
+          send({ method: "turn/completed", params: { threadId: thread.id, turn } });
+          if (earlyCompletion) send({ id: message.id, result: { turn } });
           break;
         }
 
@@ -610,9 +675,11 @@ rl.on("line", (line) => {
 
 	      case "turn/interrupt": {
 	        state.lastInterrupt = {
+            pid: process.pid,
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId
 	        };
+        (state.interrupts ??= []).push(state.lastInterrupt);
 	        saveState(state);
 	        const pending = interruptibleTurns.get(message.params.turnId);
 	        if (pending) {

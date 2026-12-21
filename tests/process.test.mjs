@@ -1,7 +1,13 @@
+// Modified for oz.
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+import { bashPath, terminateProcessTree } from "../plugins/oz/scripts/lib/process.mjs";
+
+test("SessionStart can prepend a Windows plugin path to Git Bash PATH", () => {
+  assert.equal(bashPath("C:\\Users\\A B\\oz", "win32"), "/c/Users/A B/oz");
+  assert.equal(bashPath("/mnt/c/test", "linux"), "/mnt/c/test");
+});
 
 test("terminateProcessTree uses taskkill on Windows", () => {
   let captured = null;
@@ -52,4 +58,17 @@ test("terminateProcessTree treats missing Windows processes as already stopped",
   assert.equal(outcome.method, "taskkill");
   assert.equal(outcome.result.status, 128);
   assert.match(outcome.result.stdout, /not found/i);
+});
+
+test("terminateProcessTree falls back to the PID on ESRCH for a non-leader", () => {
+  const attempts = [];
+  const outcome = terminateProcessTree(101, {
+    platform: "linux", signal: "SIGKILL",
+    killImpl(pid, signal) {
+      attempts.push([pid, signal]);
+      if (pid < 0) throw Object.assign(new Error(), { code: "ESRCH" });
+    }
+  });
+  assert.equal(outcome.delivered, true);
+  assert.deepEqual(attempts, [[-101, "SIGKILL"], [101, "SIGKILL"]]);
 });
