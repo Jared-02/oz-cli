@@ -1,7 +1,27 @@
 <!-- Modified for oz. -->
-# oz
+<div align="center">
+  <img src=".github/assets/oz-icon.png" width="200" alt="oz">
+  <h1>oz</h1>
+  <p><strong>A familiar for your coding agent.</strong></p>
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
+    <img src="https://img.shields.io/badge/node-%E2%89%A518.18-339933" alt="Node.js 18.18 or later">
+    <a href="plugins/oz/CHANGELOG.md"><img src="https://img.shields.io/github/package-json/v/Jared-02/oz-cli" alt="Version"></a>
+  </p>
+  <p>
+    <a href="#install-in-claude-code">Install</a> ·
+    <a href="#commands">Commands</a> ·
+    <a href="#permissions">Permissions</a> ·
+    <a href="#configuration-and-state">Configuration</a>
+  </p>
+</div>
 
-oz connects Claude Code to the local Codex CLI. It hands off tasks and reviews, tracks each job, and brings back the answer, changed files, approval denials and questions. Each delegation uses your Codex quota, so it starts only when you ask. You can resume a specific Codex session by job ID.
+oz connects Claude Code to the local Codex CLI. When you ask, with a `/oz:*` command or in plain words, it hands a task or review to Codex, tracks the job and brings back the result.
+
+- **Runs only when you ask.** Nothing in oz starts a delegation on its own, because each one spends your Codex quota.
+- **Resumes the exact session.** Each task keeps its Codex session, and `--resume <job-id>` continues it with the same context, working directory and settings.
+- **Brings back results, not transcripts.** The result carries the answer, changed files, approval denials and Codex's questions. The full event stream stays in a log file you can open.
+- **Keeps your Codex setup.** Model and effort you leave unset come from your Codex configuration, and new model IDs pass straight through.
 
 ## Install in Claude Code
 
