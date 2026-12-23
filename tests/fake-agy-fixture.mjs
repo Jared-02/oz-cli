@@ -7,8 +7,10 @@ import { writeExecutable } from "./helpers.mjs";
  *
  * Scenario fields: signedIn, errors ({ [method]: error }), silent (methods left
  * unanswered), deaf (ignores session/cancel and the end of its input), stopReason,
- * unlisted (sessions start without a model list, as they do offline), and turn, a
- * list of steps:
+ * unlisted (sessions start without a model list, as they do offline), modes (the IDs
+ * a session offers), delay ({ [method]: ms }), settings (what /config reports),
+ * query ({ delay, stdout, stderr, exit }, overrides the reply to /config), and two
+ * lists of steps, turn and startup, which plays as soon as a session is ready:
  *   { text, messageId } { tool, status } { request, params } { raw } { exit, stderr } { hold }
  *   { closeInput }, after which requests go unanswered
  * "$SESSION" in a step becomes the session ID. hold waits for session/cancel.
@@ -21,8 +23,9 @@ const readline = require("node:readline");
 const { randomUUID } = require("node:crypto");
 const scenario = ${JSON.stringify(scenario)};
 const record = entry => fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(entry) + "\\n");
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const argv = process.argv.slice(2);
-record({ argv, pid: process.pid, env: Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("OZ_"))) });
+record({ argv, pid: process.pid, cwd: process.cwd(), env: Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("OZ_"))) });
 
 if (argv[0] === "--version") {
   console.log("1.6.2");
@@ -33,25 +36,37 @@ if (argv[0] === "--version") {
     process.exitCode = 1;
   }
 } else if (argv[0] === "acp") serve();
+else if (argv[0] === "-p") config(scenario.query ?? {});
+
+async function config({ delay = 0, stdout, stderr = "", exit = 0 }) {
+  await sleep(delay);
+  const config = { agentMode: "", model: "", toolPermission: "request-review", ...scenario.settings };
+  process.stderr.write(stderr);
+  process.stdout.write(stdout ?? JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "config", data: { config } } }));
+  process.exitCode = exit;
+}
 
 function serve() {
   const send = message => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
   let inputOpen = true, sessionId, release, model = "gemini-4-neon", level = "high", mode = "default";
   const waiting = new Map();
   const update = event => send({ method: "session/update", params: { sessionId, update: event } });
-  const levels = ["low", "medium", "high"];
-  const modelIds = [...levels.map(value => "gemini-4-neon-" + value), "gemini-pro-orchestrator"];
+  const availableModels = [
+    ...["Low", "Medium", "High"].map(name => ({ modelId: "gemini-4-neon-" + name.toLowerCase(), name: "Gemini Neon (" + name + ")" })),
+    { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" }
+  ];
+  const availableModes = (scenario.modes ?? ["default", "accept-edits", "auto", "plan"]).map(id => ({ id, name: id }));
   const configOptions = () => [
     ...(scenario.unlisted ? [] : [{ id: "model", currentValue: model }, { id: "thought_level", currentValue: level }]),
     { id: "mode", currentValue: mode }
   ];
   const session = () => ({
-    models: scenario.unlisted ? undefined : { availableModels: modelIds.map(modelId => ({ modelId, name: modelId })), currentModelId: model + "-" + level },
-    modes: { currentModeId: mode, availableModes: [] }, configOptions: configOptions()
+    models: scenario.unlisted ? undefined : { availableModels, currentModelId: model + "-" + level },
+    modes: { currentModeId: mode, availableModes }, configOptions: configOptions()
   });
 
-  async function turn() {
-    for (const [index, raw] of (scenario.turn ?? [{ text: "Done." }]).entries()) {
+  async function play(steps) {
+    for (const [index, raw] of steps.entries()) {
       const step = JSON.parse(JSON.stringify(raw).replaceAll("$SESSION", sessionId));
       if (step.closeInput) {
         process.stdin.destroy();
@@ -82,7 +97,6 @@ function serve() {
       }
       if (step.hold) await new Promise(resolve => release = resolve);
     }
-    return { stopReason: scenario.stopReason ?? "end_turn", usage: {} };
   }
 
   const methods = {
@@ -106,7 +120,10 @@ function serve() {
       level = params.value;
       return { configOptions: configOptions() };
     },
-    "session/prompt": turn
+    "session/prompt": async () => {
+      await play(scenario.turn ?? [{ text: "Done." }]);
+      return { stopReason: scenario.stopReason ?? "end_turn", usage: {} };
+    }
   };
 
   const input = readline.createInterface({ input: process.stdin });
@@ -119,8 +136,10 @@ function serve() {
     if (scenario.silent?.includes(method)) return;
     const error = scenario.errors?.[method];
     if (error) return send({ id, error });
+    await sleep(scenario.delay?.[method] ?? 0);
     const result = await methods[method](params);
     send({ id, result });
+    if (["session/new", "session/resume"].includes(method)) await play(scenario.startup ?? []);
     if (method.startsWith("session/set_")) update({ sessionUpdate: "config_option_update", configOptions: configOptions() });
   });
   // Real agy also takes a moment to exit.
@@ -128,7 +147,7 @@ function serve() {
 }
 `);
   return {
-    /** Every invocation ({ argv, env }) and every message agy received, in order. */
+    /** Every invocation ({ argv, pid, cwd, env }) and every message agy received, in order. */
     log: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : []
   };
 }

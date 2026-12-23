@@ -1,7 +1,8 @@
 import { agentEnv } from "../../core/config.mjs";
 import { binaryAvailable } from "../../lib/process.mjs";
 import { deferredAnswer } from "../../lib/text.mjs";
-import { AcpClient, AcpError } from "./acp.mjs";
+import { AcpClient, AgyError } from "./acp.mjs";
+import { SettingsQuery } from "./settings.mjs";
 
 const PHASES = { execute: "running", edit: "editing", delete: "editing", move: "editing" };
 const STOP_STATUS = { end_turn: "completed", cancelled: "cancelled" };
@@ -37,6 +38,35 @@ function failureKind({ code, message }, unlisted) {
   if (unlisted || message.includes("network issue")) return "connection";
   if (message.startsWith("Unknown model ID")) return "model_not_found";
   return "other";
+}
+
+/**
+ * The saved agent mode for a native session, or null to keep the default mode it starts in.
+ * Without the setting the task fails: the default mode may allow more than the user's own, such as plan.
+ */
+function savedMode({ config, error }, { modes }, notes) {
+  if (error) throw error;
+  const { agentMode, toolPermission } = config;
+  // agy ranks strict above these two modes. Whether its ACP sessions do is unverified.
+  if (!agentMode || (toolPermission === "strict" && ["auto", "accept-edits"].includes(agentMode))) return null;
+  // agy itself uses the default mode where auto is not available.
+  if (agentMode === "auto" && !modes?.availableModes.some(({ id }) => id === "auto")) {
+    notes.push("agy's agent mode setting is auto, which this session does not offer. The session stays in the default mode.");
+    return null;
+  }
+  return agentMode;
+}
+
+/** The ID of the saved model, which agy stores by its display name, or null to keep the session's own. */
+function savedModel({ config, error }, { models }, notes) {
+  if (error) {
+    notes.push("The session keeps its initial model, because the saved one is unknown. " + error.message);
+    return null;
+  }
+  if (!config.model) return null;
+  const saved = models?.availableModels.find(({ name }) => name === config.model);
+  if (!saved) notes.push(`The session keeps its initial model, because agy does not list the saved one, ${config.model}.`);
+  return saved?.modelId ?? null;
 }
 
 /** Collects one turn's result and passes updates and requests on as oz callbacks. */
@@ -187,9 +217,11 @@ async function runTask(request, callbacks) {
   const client = new AcpClient(args, { cwd, env }, {
     onMessage: callbacks.onEvent, onUpdate: event => turn.update(event), onRequest: message => turn.reply(message)
   });
+  const query = mode === "native" || model === null ? new SettingsQuery({ cwd, env }) : null;
 
   let prompting = false;
   function abort() {
+    query?.stop();
     client.killAfter(CANCEL_GRACE_MS);
     // SIGTERM is no substitute: agy 1.6.2 reported a turn it cut short as end_turn.
     if (prompting) client.send({ method: "session/cancel", params: { sessionId: turn.sessionId } });
@@ -214,9 +246,12 @@ async function runTask(request, callbacks) {
     const sessionId = resumeRemoteSessionId ?? session.sessionId;
     turn.start(sessionId, session);
 
-    // A resumed session starts over in the default mode.
-    if (mode === "auto") await client.request("session/set_mode", { sessionId, modeId: "auto" });
-    if (model !== null) await client.request("session/set_model", { sessionId, modelId: model });
+    // Every ACP session starts in the default mode with agy's own first model, a resumed one too.
+    const settings = query && await client.waitFor(query.outcome);
+    const modeId = mode === "native" ? savedMode(settings, session, result.notes) : mode === "auto" ? "auto" : null;
+    if (modeId !== null) await client.request("session/set_mode", { sessionId, modeId });
+    const modelId = model ?? savedModel(settings, session, result.notes);
+    if (modelId !== null) await client.request("session/set_model", { sessionId, modelId });
     if (effort !== null) {
       await client.request("session/set_config_option", { sessionId, configId: "thought_level", value: effort });
     }
@@ -231,14 +266,15 @@ async function runTask(request, callbacks) {
       result.errorMessage = "agy ended the turn with stop reason " + stopReason + ".";
     }
   } catch (error) {
-    if (error !== client.failure && !(error instanceof AcpError)) throw error;
-    result.failureKind = error instanceof AcpError ? failureKind(error, turn.unlisted) : "runtime_exited";
+    if (error !== client.failure && !(error instanceof AgyError)) throw error;
+    result.failureKind = error instanceof AgyError ? failureKind(error, turn.unlisted) : "runtime_exited";
     result.errorMessage = error.message;
   } finally {
     prompting = false;
+    query?.stop();
     // The session stays locked until its process is gone.
     client.killAfter(EXIT_GRACE_MS);
-    await client.close();
+    await Promise.all([client.close(), query?.closed]);
     signal.removeEventListener("abort", abort);
     turn.flushThoughts();
     if (client.stderr) callbacks.onLog("stderr", client.stderr);

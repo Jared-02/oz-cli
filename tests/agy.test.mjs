@@ -39,7 +39,8 @@ function fixture(scenario) {
   return {
     cwd, bin, env, cli, json, log,
     methods: () => log().filter(entry => entry.method).map(({ method, params }) => [method, params]),
-    sessions: () => log().filter(entry => entry.argv?.[0] === "acp")
+    sessions: () => log().filter(entry => entry.argv?.[0] === "acp"),
+    queries: () => log().filter(entry => entry.argv?.[0] === "-p")
   };
 }
 
@@ -129,11 +130,11 @@ test("resuming by job ID, UUID and --resume-last sets the mode and settings agai
   }
 });
 
-test("native and full leave the mode alone, full skips permissions and added directories are passed on", () => {
-  const { cwd, json, methods, sessions } = fixture();
-  assert.equal(json(...task, "--mode", "native", "go").status, "completed");
+test("agy's agent mode setting changes neither auto nor full, full skips permissions and added directories are passed on", () => {
+  const { cwd, json, methods, sessions } = fixture({ settings: { agentMode: "plan" } });
+  assert.equal(json(...task, "go").status, "completed");
   assert.equal(json(...task, "--mode", "full", "--add-dir", "one dir", "--add-dir", "two", "go").status, "completed");
-  assert.ok(methods().every(([method]) => method !== "session/set_mode"));
+  assert.deepEqual(methods().filter(([method]) => method === "session/set_mode").map(([, { modeId }]) => modeId), ["auto"]);
   assert.deepEqual(sessions().map(({ argv }) => argv), [
     ["acp"],
     ["acp", "--add-dir", path.join(cwd, "one dir"), "--add-dir", path.join(cwd, "two"), "--dangerously-skip-permissions"]
@@ -285,13 +286,16 @@ test("a form that is not agy's question is declined and reported", () => {
 for (const [name, scenario, method] of [
   ["a running turn, whatever agy reports", { turn: [{ text: "Partial." }, { hold: true }], stopReason: "end_turn" }, "session/prompt"],
   ["a session that is still starting", { silent: ["session/new"] }, "session/new"],
+  ["a session that waits for agy's settings", { query: { delay: 9000 } }, "session/new"],
   ["an agy that no longer responds", { turn: [{ text: "Partial." }, { hold: true }], deaf: true }, "session/prompt"]
 ]) {
   test(`cancel stops ${name}`, async () => {
-    const { cwd, env, methods, sessions } = fixture(scenario);
+    const { cwd, env, methods, queries, sessions } = fixture(scenario);
     const child = spawn(process.execPath, [SCRIPT, ...task, "go"], { cwd, env, stdio: "ignore" });
     const exited = once(child, "exit");
-    for (let i = 0; i < 200 && methods().at(-1)?.[0] !== method; i++) await sleep(20);
+    const waiting = Boolean(scenario.query);
+    const ready = () => methods().at(-1)?.[0] === method && (!waiting || listJobs()[0].remoteSessionId);
+    for (let i = 0; i < 200 && !ready(); i++) await sleep(20);
     const start = Date.now();
     // In this process, so that the exited child is reaped while cancel waits.
     const { data: job } = await main(["cancel", "--cwd", cwd], [agy]);
@@ -299,12 +303,13 @@ for (const [name, scenario, method] of [
     assert.equal(job.failureKind, null);
     assert.equal(job.errorMessage, null);
     assert.ok(Date.now() - start < 2800);
-    assert.throws(() => process.kill(sessions()[0].pid, 0), { code: "ESRCH" });
+    assertGone(...sessions(), ...queries());
     await exited;
     const turn = method === "session/prompt";
     assert.deepEqual(methods().at(-1), turn ? ["session/cancel", { sessionId: job.remoteSessionId }] : [method, { cwd, mcpServers: [] }]);
     assert.equal(job.finalMessage, turn ? "Partial." : "");
-    assert.equal(Boolean(job.resumeCommand), turn);
+    assert.equal(Boolean(job.resumeCommand), turn || waiting);
+    assert.deepEqual(job.notes, []);
   });
 }
 
@@ -368,9 +373,9 @@ for (const [name, turn] of [
 }
 
 for (const [name, scenario, args, errorMessage] of [
-  ["an error sent as text", { turn: [{ text: executorError }] }, ["--mode", "full"], executorError.trim()],
+  ["an error sent as text", { turn: [{ text: executorError }] }, ["--mode", "native"], executorError.trim()],
   ["a refused model", { errors: { "session/set_model": { code: -32602, message: "Unknown model ID: gemini-4-neon-low" } } },
-    ["--mode", "full", "--model", "gemini-4-neon-low"], "Unknown model ID: gemini-4-neon-low"],
+    ["--mode", "native", "--model", "gemini-4-neon-low"], "Unknown model ID: gemini-4-neon-low"],
   ["a refused mode", { errors: { "session/set_mode": { code: -32602, message: "Auto mode is not available" } } }, [],
     "Auto mode is not available"]
 ]) {
@@ -415,7 +420,7 @@ for (const [type, missing, event] of [
     assert.equal(job.finalMessage, "Kept.");
     assert.equal(job.denials.length, 1);
     assert.deepEqual(job.touchedFiles, ["/work/kept.txt"]);
-    assert.throws(() => process.kill(sessions()[0].pid, 0), { code: "ESRCH" });
+    assertGone(...sessions());
     assert.equal(json(...task, "--resume", job.jobId, "again").remoteSessionId, job.remoteSessionId);
     assert.equal(methods().at(-1)[0], "session/prompt");
   });
@@ -432,6 +437,137 @@ test("a failed write loses no output that agy sends before it exits", () => {
   assert.equal(job.denials.length, 1);
   assert.deepEqual(job.touchedFiles, ["/work/kept.txt"]);
 });
+
+const setters = methods => methods().filter(([method]) => method.startsWith("session/set_"))
+  .map(([method, { sessionId, ...params }]) => [method.slice("session/set_".length), ...Object.values(params)]);
+
+for (const [name, settings, mode, note, scenario] of [
+  ["auto", { agentMode: "auto" }, "auto"],
+  ["plan, under strict too", { agentMode: "plan", toolPermission: "strict" }, "plan"],
+  ["a mode oz does not know", { agentMode: "new-mode" }, "new-mode"],
+  ["nothing for Default", { agentMode: "" }],
+  ["nothing for auto under strict", { agentMode: "auto", toolPermission: "strict" }],
+  ["nothing for accept-edits under strict", { agentMode: "accept-edits", toolPermission: "strict" }],
+  ["nothing but a note where auto is unavailable", { agentMode: "auto" }, undefined, /auto, which this session does not offer/,
+    { modes: ["default", "accept-edits", "plan"] }]
+]) {
+  test(`native applies agy's own agent mode, on a resume too: ${name}`, () => {
+    const { json, methods, queries } = fixture({ settings, ...scenario });
+    const first = json(...task, "--mode", "native", "go");
+    const second = json(...task, "--resume", first.jobId, "go");
+    for (const job of [first, second]) {
+      assert.equal(job.status, "completed");
+      assert.equal(job.notes.length, note ? 1 : 0);
+      if (note) assert.match(job.notes[0], note);
+    }
+    assert.deepEqual(setters(methods), mode ? [["mode", mode], ["mode", mode]] : []);
+    assert.equal(queries().length, 2);
+  });
+}
+
+test("a saved mode that agy refuses fails a native job before the prompt", () => {
+  const { json, methods } = fixture({
+    settings: { agentMode: "plan" }, errors: { "session/set_mode": { code: -32602, message: "Unknown mode: plan" } }
+  });
+  const job = json(...task, "--mode", "native", "go");
+  assert.equal(job.failureKind, "other");
+  assert.equal(job.errorMessage, "Unknown mode: plan");
+  assert.equal(methods().at(-1)[0], "session/set_mode");
+});
+
+test("agy's saved model applies when the request has none, before the effort", () => {
+  const { json, methods, queries } = fixture({ settings: { model: "Gemini Neon (Low)", agentMode: "plan" } });
+  const saved = json(...task, "--mode", "full", "--effort", "medium", "go");
+  assert.deepEqual(setters(methods), [["model", "gemini-4-neon-low"], ["config_option", "thought_level", "medium"]]);
+  assert.equal(json(...task, "--mode", "full", "go").effectiveModel, "gemini-4-neon-low");
+  assert.equal(saved.model, null);
+  assert.deepEqual(saved.notes, []);
+
+  const count = [setters(methods).length, queries().length];
+  for (const mode of ["full", "auto"]) json(...task, "--mode", mode, "--model", "gemini-4-neon-high", "go");
+  assert.equal(queries().length, count[1], "nothing to ask agy for");
+  json(...task, "--mode", "native", "--model", "gemini-4-neon-high", "go");
+  assert.equal(queries().length, count[1] + 1);
+  assert.deepEqual(setters(methods).slice(count[0]), [["model", "gemini-4-neon-high"], ["mode", "auto"], ["model", "gemini-4-neon-high"],
+    ["mode", "plan"], ["model", "gemini-4-neon-high"]]);
+});
+
+test("a saved model that the session does not list is left out with a note", () => {
+  for (const unlisted of [false, true]) {
+    const { json, methods } = fixture({ settings: { model: "Retired Model (High)" }, unlisted });
+    const job = json(...task, "--mode", "full", "go");
+    assert.equal(job.status, "completed");
+    assert.match(job.notes.join(), /does not list the saved one, Retired Model \(High\)/);
+    assert.deepEqual(setters(methods), []);
+  }
+});
+
+for (const [name, query, pattern] of [
+  ["exits with an error", { stdout: "", stderr: "error: settings.json is not valid", exit: 1 }, /did not report its settings\.\nerror: settings\.json/],
+  ["answers a prompt instead", { stdout: JSON.stringify({ status: "SUCCESS", response: "Not a recognized command." }) }, /Not a recognized command/],
+  ["prints no JSON", { stdout: "Updating agy..." }, /Updating agy/]
+]) {
+  test(`a settings query that ${name} fails a native job before the prompt and is a note elsewhere`, () => {
+    const { json, methods } = fixture({ query });
+    const native = json(...task, "--mode", "native", "go");
+    assert.equal(native.status, "failed");
+    assert.equal(native.failureKind, "other");
+    assert.match(native.errorMessage, pattern);
+    assert.ok(native.resumeCommand);
+    assert.equal(methods().at(-1)[0], "session/new");
+    const auto = json(...task, "go");
+    assert.equal(auto.status, "completed");
+    assert.equal(auto.notes.length, 1);
+    assert.match(auto.notes[0], pattern);
+  });
+}
+
+test("the settings query runs where the task does, with a fixed argument list", () => {
+  const { json, queries } = fixture();
+  const cwd = fs.realpathSync(makeTempDir());
+  json(...task, "--cwd", cwd, "go");
+  const [{ argv, cwd: ran, env }] = queries();
+  assert.deepEqual(argv, ["-p", "/config", "--output-format", "json", "--settings", '{"disableSlashCommands":false}']);
+  assert.equal(ran, cwd);
+  assert.deepEqual(env, { ...env, OZ_DEPTH: "1" });
+});
+
+function assertGone(...processes) {
+  for (const { pid } of processes) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+}
+
+for (const [name, scenario, status] of [
+  ["succeeds long before the session is ready", { delay: { "session/new": 500 } }, "completed"],
+  ["fails long before the session is ready", { delay: { "session/new": 500 }, query: { stdout: "", exit: 1 } }, "failed"],
+  ["ends after the session is ready", { query: { delay: 500 } }, "completed"]
+]) {
+  test(`a settings query that ${name} is applied in turn`, () => {
+    const { json, methods, queries, sessions } = fixture({ settings: { agentMode: "plan" }, ...scenario });
+    const job = json(...task, "--mode", "native", "go");
+    assert.equal(job.status, status, job.errorMessage);
+    assert.ok(job.resumeCommand);
+    assert.deepEqual(methods().slice(2).map(([method]) => method), status === "completed" ? ["session/set_mode", "session/prompt"] : []);
+    assertGone(...queries(), ...sessions());
+  });
+}
+
+for (const [name, startup, pattern] of [
+  ["exits", [{ exit: 3 }], /exited \(3\)/],
+  ["sends a message oz cannot process", [updates({ sessionUpdate: "tool_call_update", kind: "edit", status: "completed" })], /tool_call_update/]
+]) {
+  test(`the settings query ends at once when agy acp ${name}`, () => {
+    const { json, methods, queries, sessions } = fixture({ startup, query: { delay: 9000 } });
+    const start = Date.now();
+    const job = json(...task, "go");
+    assert.equal(job.failureKind, "runtime_exited");
+    assert.match(job.errorMessage, pattern);
+    assert.deepEqual(job.notes, []);
+    assert.ok(job.resumeCommand);
+    assert.ok(Date.now() - start < 5000);
+    assert.equal(methods().at(-1)[0], "session/new");
+    assertGone(...queries(), ...sessions());
+  });
+}
 
 test("a missing agy is reported with where to get it", () => {
   const { env, json } = fixture();
