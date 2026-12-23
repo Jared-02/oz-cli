@@ -363,6 +363,8 @@ for (const [name, turn] of [
     { text: "\n⚠ Disk space", messageId: "one" }, { text: "\n⚠ is low.\n", messageId: "one" }]],
   ["no newline at the end", [{ text: "\n⚠ Disk space is low." }]],
   ["a tool call after it", [{ text: networkError }, { tool: edit("/work/kept.txt") }]],
+  ["the end of an earlier tool call after it", [{ text: networkError },
+    updates({ sessionUpdate: "tool_call_update", toolCallId: "call_x", kind: "execute", title: "sleep 1", status: "completed" })]],
   ["more text after it", [{ text: networkError }, { text: "\n\nIt works again." }]]
 ]) {
   test(`text is an answer, not an error, with ${name}`, () => {
@@ -621,6 +623,33 @@ test("setup without a target succeeds when any target is ready", () => {
     assert.match(result.stdout, signedIn ? /^agy \| agy 1\.6\.2 \| Signed in as/m : /^agy \|.*run 'agy login'/m);
     assert.equal(cli("setup", "--target", "agy").status, only);
   }
+});
+
+test("a cancelled task stops the settings query at once and says nothing about it", async () => {
+  // agy acp ignores the end of its input here, so it outlives the query by far.
+  const { cwd, env, queries, sessions } = fixture({ deaf: true, query: { delay: 9000 } });
+  const controller = new AbortController();
+  const none = () => {};
+  let started;
+  const ready = new Promise(resolve => { started = resolve; });
+  const running = agy.runTask({
+    jobId: "job-00000000", cwd, workspaceRoot: cwd, prompt: "go", mode: "full", network: "native",
+    addDirs: [], model: null, effort: null, resumeRemoteSessionId: null, outputSchema: null, depth: 1, env,
+    signal: controller.signal
+  }, {
+    onRemoteSession: started, onProgress: none, onEvent: none, onLog: none, onDenial: none, onQuestion: none
+  });
+  await ready;
+  for (let i = 0; i < 200 && !queries().length; i++) await sleep(20);
+  controller.abort();
+  await sleep(500);
+  assertGone(...queries());
+  process.kill(sessions()[0].pid, 0);
+  const result = await running;
+  assertGone(...sessions());
+  assert.equal(result.status, "cancelled");
+  assert.ok(result.remoteSessionId);
+  assert.deepEqual(result.notes, []);
 });
 
 test("a task ends after its agy process and reports the model ID agy lists, with the level it runs at", async () => {
