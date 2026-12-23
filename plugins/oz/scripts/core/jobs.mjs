@@ -96,7 +96,9 @@ export async function runJob(job, adapter) {
   // Intercepted once, so a second Ctrl+C still ends a stuck process.
   process.once("SIGINT", abort);
   const { signal } = controller;
-  const { retention, ...request } = job.request;
+  const { retention, requestedNetwork, ...request } = job.request;
+  const notes = adapter.controlsNetwork === false && requestedNetwork
+    ? [`${adapter.id} decides network access through its own rules. --network had no effect.`] : [];
   /** @type {(() => void) | null} */
   let release = null;
   function lock(id) {
@@ -157,8 +159,9 @@ export async function runJob(job, adapter) {
     } catch (error) {
       result = { status: "failed", failureKind: "other", errorMessage: error instanceof Error ? error.message : String(error) };
     }
-    if (signal.aborted) return finish(job, "cancelled", null, result?.errorMessage, result?.finalMessage, result?.notes);
-    return finish(job, result.status, result.failureKind, result.errorMessage, result.finalMessage, result.notes);
+    notes.push(...result?.notes ?? []);
+    if (signal.aborted) return finish(job, "cancelled", null, result?.errorMessage, result?.finalMessage, notes);
+    return finish(job, result.status, result.failureKind, result.errorMessage, result.finalMessage, notes);
   } finally {
     release?.();
     for (const name of ["SIGTERM", "SIGINT", "SIGHUP"]) process.off(name, abort);
@@ -195,8 +198,8 @@ export async function cancel(job, adapter, timeout = 3000) {
       job = readJob(job.id);
       if (active(job) && job.pid === pid) {
         const result = finish({ ...job }, "cancelled");
-        const fallback = await adapter.cancel(job);
-        if (fs.existsSync(job.logFile)) log(job, fallback.detail);
+        const fallback = await adapter.cancel?.(job);
+        if (fallback && fs.existsSync(job.logFile)) log(job, fallback.detail);
         return result;
       }
     }

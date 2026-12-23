@@ -1,7 +1,6 @@
-import { truncate } from "../../lib/text.mjs";
+import { deferredAnswer, truncate } from "../../lib/text.mjs";
 
 const declined = "Automatic approval may be disabled for this account or configuration, or an interactive confirmation was requested. The request was declined according to the protocol.";
-const deferred = "The delegating agent cannot answer synchronously. The question has been passed on and will be answered after this turn.";
 
 function summary(value) {
   if (value == null) return null;
@@ -55,7 +54,7 @@ export function serverReply(message, callbacks) {
         delivery: "sync", id: q.id, header: q.header, question: q.question, options: q.options,
         isBlocking: params.isBlocking, timestamp: new Date().toISOString()
       });
-      return [q.id, { answers: [deferred] }];
+      return [q.id, { answers: [deferredAnswer] }];
     }));
     return { id, result: { answers } };
   }

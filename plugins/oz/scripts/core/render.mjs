@@ -47,7 +47,8 @@ export function render(job) {
     lines.push(`- Approval denial: ${fields.filter(Boolean).join(" | ")}`);
   }
   for (const question of job.pendingQuestions) {
-    lines.push(`- Pending question (${question.delivery}): ${[question.header, question.question].filter(Boolean).join(" — ")}`);
+    const kind = question.delivery + (question.isMultiSelect ? ", multi-select" : "");
+    lines.push(`- Pending question (${kind}): ${[question.header, question.question].filter(Boolean).join(" — ")}`);
     for (const option of question.options ?? []) {
       lines.push(`  - ${[option.label, option.description].filter(Boolean).join(" — ")}`);
     }

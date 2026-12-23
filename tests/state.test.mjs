@@ -191,6 +191,16 @@ test("cancel uses the adapter fallback only after a dead owner left no terminal 
   assert.match(fs.readFileSync(job.logFile, "utf8"), /fallback called/);
 });
 
+test("a job whose adapter has no cancel fallback is still cancelled after its owner died", async t => {
+  const [{ child, done }] = await contenders(t, [...run, "hold"]);
+  const job = await running();
+  child.kill("SIGKILL");
+  await done;
+  const { cancel: _, ...adapter } = stub;
+  assert.equal((await cancel(job, adapter)).status, "cancelled");
+  assert.equal(readJob(job.id).status, "cancelled");
+});
+
 test("repeated SIGHUP is survived and a second SIGINT ends a stuck owner", { skip: process.platform === "win32" }, async t => {
   const [{ child, done }] = await contenders(t, [...run, "ignore abort"]);
   await running();

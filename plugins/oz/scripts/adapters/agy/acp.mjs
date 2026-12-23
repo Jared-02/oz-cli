@@ -49,6 +49,8 @@ export class AcpClient {
   }
 
   receive(line) {
+    // The turn already misses a message. What follows would pass for a whole one.
+    if (this.failure) return;
     let message;
     try {
       message = JSON.parse(line);
@@ -56,6 +58,15 @@ export class AcpClient {
       this.fail(new Error("agy acp sent a line that is not JSON: " + line));
       return;
     }
+    try {
+      this.dispatch(message);
+    } catch (error) {
+      const type = message?.params?.update?.sessionUpdate ?? message?.method ?? "reply";
+      this.fail(new Error(`oz could not process a ${type} message from agy acp: ${error.message}`));
+    }
+  }
+
+  dispatch(message) {
     this.handlers.onMessage(message);
     if (message.method === "session/update") this.handlers.onUpdate(message.params.update);
     else if (message.method && message.id !== undefined) {
@@ -64,9 +75,10 @@ export class AcpClient {
       this.send(reply);
     } else if (!message.method) {
       const request = this.pending.get(message.id);
-      this.pending.delete(message.id);
       if (message.error) request?.reject(new AcpError(message.error));
       else request?.resolve(message.result);
+      // Last, so that a reply oz cannot read leaves the request for fail() to reject.
+      this.pending.delete(message.id);
     }
   }
 
@@ -89,9 +101,21 @@ export class AcpClient {
     });
   }
 
+  /** Waits for a promise that never rejects, but no longer than the connection lasts. */
+  waitFor(promise) {
+    if (this.failure) return Promise.reject(this.failure);
+    return new Promise((resolve, reject) => {
+      this.pending.set(promise, { resolve, reject });
+      void promise.then(resolve);
+    });
+  }
+
   initialize() {
     return this.request("initialize", {
-      protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "oz", version: manifest.version }
+      protocolVersion: 1,
+      // Without it agy writes a question as text and ends the turn.
+      clientCapabilities: { elicitation: { form: {} } },
+      clientInfo: { name: "oz", version: manifest.version }
     });
   }
 
