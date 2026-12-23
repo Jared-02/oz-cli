@@ -1,6 +1,18 @@
 <!-- Modified for oz. -->
 # Changelog
 
+## 0.2.1
+
+All of these concern `agy` tasks.
+
+- `native` now follows the settings in effect for your `agy`, including its agent mode. It used to run every task in the default mode. If oz cannot read the settings, the task fails before the prompt is sent.
+- A task without a model uses the one saved in your `agy` settings.
+- An error that `agy` reports during a turn, such as a lost connection, fails the job. It used to count as completed.
+- Results keep everything `agy` said during the turn, not just the text after its last tool call.
+- `agy` carries on after asking a question, and questions that take several answers are marked `multi-select`.
+- Notes say when a declined permission request ended the turn, and when `agy` may ask again after an approval.
+- A message that oz cannot read fails the job with its cause instead of crashing oz.
+
 ## 0.2.0
 
 - Added Antigravity (`agy`) as a second target for tasks, in preview. Use `/oz:agy` or ask for it by name. It resumes sessions, cancels jobs and returns denials and questions as Codex tasks do.

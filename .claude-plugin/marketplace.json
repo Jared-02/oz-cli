@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Delegate tasks to Codex or Antigravity (agy, preview) and manage their sessions.",
-    "version": "0.2.0"
+    "version": "0.2.1"
   },
   "plugins": [
     {
       "name": "oz",
       "description": "Delegate tasks to Codex or Antigravity (agy, preview) and manage their sessions.",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "source": "./plugins/oz"
     }
   ]
