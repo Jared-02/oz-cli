@@ -146,6 +146,9 @@ export async function main([command, ...args], registry) {
       return { data: { failureKind: "depth_limit", errorMessage }, text: "depth_limit: " + errorMessage, exitCode: 1 };
     }
     const resolved = settings(options, config, previous, cwd, review);
+    const unsupported = adapter.unsupportedModes?.[review ? "readonly" : resolved.mode];
+    if (unsupported) throw new Error(`${target} does not support ${review ? "reviews" : resolved.mode + " mode"}. ${unsupported}`);
+    if (adapter.controlsNetwork === false) resolved.network = "native";
     const request = { cwd, workspaceRoot, ...resolved, depth: depth + 1 };
     let title;
     if (review) {
@@ -183,7 +186,7 @@ export async function main([command, ...args], registry) {
           return line + " from " + (find(row.target).formatConfigSource?.(source) ?? JSON.stringify(source));
         })
       ].join("\n")).join("\n"),
-      exitCode: data.every(row => row.auth?.authenticated) ? 0 : 1
+      exitCode: data.some(row => row.auth?.authenticated) ? 0 : 1
     };
   }
   if (command === "transfer") {

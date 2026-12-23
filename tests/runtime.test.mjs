@@ -112,7 +112,7 @@ for (const [behavior, provider, detail] of [
 ]) {
   test(`setup reports provider and auth via app-server (${behavior})`, () => {
     const { json } = fixture(behavior);
-    const [report] = json("setup");
+    const [report] = json("setup", "--target", "codex");
     assert.equal(report.available, true);
     assert.equal(report.version, "codex-cli test");
     assert.equal(report.auth.authenticated, true);
@@ -138,13 +138,13 @@ test("setup reports the install command when the CLI is missing", () => {
 });
 
 test("setup reports how to authenticate when the provider requires login", () => {
-  const result = fixture("logged-out").cli("setup");
+  const result = fixture("logged-out").cli("setup", "--target", "codex");
   assert.equal(result.status, 1);
   assert.match(result.stdout, /codex login/);
 });
 
 test("setup surfaces config read failures", () => {
-  const result = fixture("config-read-fails").cli("setup");
+  const result = fixture("config-read-fails").cli("setup", "--target", "codex");
   assert.equal(result.status, 1);
   assert.match(result.stdout, /config\/read failed for cwd/);
 });
@@ -421,7 +421,7 @@ test("broker starts lazily and is reused across review, adversarial review, run 
   assert.equal(state().appServerStarts, 1);
   json(...review, "--adversarial");
   json(...task, "check");
-  json("setup");
+  json("setup", "--target", "codex");
   assert.equal(state().appServerStarts, 1);
 });
 
@@ -443,7 +443,7 @@ test("setup reuses the workspace broker and the broker receives only nested iden
   Object.assign(env, { OZ_HOST: "claude", OZ_HOST_SESSION_ID: "host", OZ_TRANSCRIPT_PATH: "file", OZ_DEPTH: "1" });
   json(...task, "first");
   assert.deepEqual(state().env, { OZ_DEPTH: "2" });
-  json("setup", "--cwd", cwd);
+  json("setup", "--target", "codex", "--cwd", cwd);
   assert.equal(state().appServerStarts, 1);
 });
 
@@ -586,7 +586,7 @@ test("SessionEnd cancels only its jobs and preserves records, resume and the bro
   assert.equal(state().lastInterrupt.pid, direct.pid);
   assert.equal(state().lastInterrupt.turnId, direct.turnId);
   const starts = state().appServerStarts;
-  json("setup");
+  json("setup", "--target", "codex");
   assert.equal(state().appServerStarts, starts);
   const again = json(...task, "--resume", first.jobId, "--background", "again");
   await waitFor(() => readJob(again.jobId).remoteTurnId);
@@ -878,13 +878,13 @@ test("setup renders readable config sources and preserves the original layers in
     approvals_reviewer: { name: { type: "sessionFlags" }, version: "v4" }
   };
   const { cli, json, state, cwd } = fixture({ config, origins });
-  const [report] = json("setup");
+  const [report] = json("setup", "--target", "codex");
   assert.deepEqual(state().lastConfigRead, { cwd, includeLayers: true });
   for (const [key, value] of Object.entries(config)) {
     assert.equal(report.auth.config[key].value, value);
     assert.deepEqual(report.auth.config[key].source, origins[key]?.name);
   }
-  const output = cli("setup").stdout;
+  const output = cli("setup", "--target", "codex").stdout;
   assert.ok(output.includes("from user config " + user.file));
   assert.match(output, /model_reasoning_effort = "future-effort" from profile work$/m);
   assert.ok(output.includes("from project config /workspace/.codex"));
@@ -1192,7 +1192,7 @@ test("setup falls back to direct while the broker is busy", async () => {
   const { jobId } = json(...task, "--background", "hold");
   await waitFor(() => readJob(jobId).remoteTurnId);
   try {
-    const [report] = json("setup");
+    const [report] = json("setup", "--target", "codex");
     assert.equal(report.auth.authenticated, true);
     assert.equal(state().appServerStarts, 2);
     assert.equal(readJob(jobId).status, "running");
@@ -1310,7 +1310,7 @@ test("broker unsubscribes a thread once after completion, cancellation and a kil
   const child = spawn(process.execPath, [SCRIPT, ...task, "two"], { cwd, env });
   const killed = await waitFor(() => listJobs().find(job => job.status === "running" && job.remoteTurnId));
   // Another client that comes and goes leaves the running turn alone.
-  json("setup");
+  json("setup", "--target", "codex");
   assert.equal(state().unsubscribes.length, 1);
   assert.equal(readJob(killed.id).status, "running");
   child.kill("SIGKILL");
@@ -1405,7 +1405,7 @@ test("after a Codex upgrade new work connects directly and the old broker finish
   const broker = loadBrokerSession(cwd);
   assert.equal(broker.codexVersion, "codex-cli test");
   env.FAKE_CODEX_VERSION = "next";
-  assert.equal(json("setup")[0].auth.authenticated, true);
+  assert.equal(json("setup", "--target", "codex")[0].auth.authenticated, true);
   assert.equal(state().appServerStarts, 2);
   const next = json(...task, "--background", "two");
   await waitFor(() => readJob(next.jobId).remoteTurnId);
@@ -1426,7 +1426,7 @@ test("an idle broker from another Codex version is bypassed and still idles out 
   assert.equal(json(...task, "two").status, "completed");
   assert.equal(state().appServerStarts, 2);
   await waitFor(() => {
-    json("setup");
+    json("setup", "--target", "codex");
     return !isAlive(pid);
   });
   json(...task, "three");

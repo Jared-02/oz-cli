@@ -9,6 +9,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const plugin = path.join(root, "plugins", "oz");
 const entry = 'node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs"';
 const commands = {
+  agy: "run --target agy",
   cancel: "cancel",
   codex: "run --target codex",
   result: "result",
@@ -27,7 +28,7 @@ function prompt(file) {
   return { fields, body };
 }
 
-test("only the eight oz commands are exposed", () => {
+test("only the nine oz commands are exposed", () => {
   const files = fs.readdirSync(path.join(plugin, "commands")).sort();
   assert.deepEqual(files, Object.keys(commands).map(name => name + ".md"));
 });

@@ -1,0 +1,348 @@
+import fs from "node:fs";
+import path from "node:path";
+import nodeTest from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+import { installFakeAgy } from "./fake-agy-fixture.mjs";
+import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
+import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { agy } from "../plugins/oz/scripts/adapters/agy/agy.mjs";
+import { main } from "../plugins/oz/scripts/core/cli.mjs";
+import { listJobs, readJob } from "../plugins/oz/scripts/core/store.mjs";
+
+const SCRIPT = fileURLToPath(new URL("../plugins/oz/scripts/oz.mjs", import.meta.url));
+const task = ["run", "--target", "agy"];
+// The fake is a script, which Windows cannot start without a shell. A real agy
+// further along PATH would run instead and spend quota.
+const test = process.platform === "win32" ? nodeTest.skip : nodeTest;
+
+nodeTest.beforeEach(() => {
+  process.env.OZ_HOME = makeTempDir();
+  process.env.XDG_CONFIG_HOME = process.env.APPDATA = makeTempDir();
+});
+
+function fixture(scenario) {
+  const cwd = makeTempDir();
+  const bin = makeTempDir();
+  const { log } = installFakeAgy(bin, scenario);
+  const env = buildEnv(bin);
+  const cli = (...args) => run(process.execPath, [SCRIPT, ...args], { cwd, env, timeout: 10000 });
+  function json(...args) {
+    const result = cli(...args, "--json");
+    assert.ok(result.stdout, result.stderr);
+    return { ...JSON.parse(result.stdout), exitCode: result.status };
+  }
+  return {
+    cwd, bin, env, cli, json, log,
+    methods: () => log().filter(entry => entry.method).map(({ method, params }) => [method, params]),
+    sessions: () => log().filter(entry => entry.argv?.[0] === "acp")
+  };
+}
+
+function config(value) {
+  const file = path.join(process.env.XDG_CONFIG_HOME, "oz", "config.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value));
+}
+
+const edit = file => ({
+  name: "write_file", kind: "edit", title: "File " + path.basename(file), locations: [{ path: file }], rawInput: { Path: file }
+});
+const command = "touch cmd.txt && \\\n  echo a long command that is kept in full " + "x".repeat(200);
+const autoReview = { antigravity: { autoReview: { decision: "escalated", mode: "accept-edits", trigger: { type: "default_fallback" } } } };
+const permission = toolCall => ({
+  request: "session/request_permission",
+  params: {
+    toolCall, _meta: autoReview,
+    options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+  }
+});
+
+test("an auto run keeps the final answer and edited files and logs the rest", () => {
+  const { cwd, json, methods, sessions } = fixture({ turn: [
+    { thought: "Thinking it over." },
+    { text: "Looking around." },
+    { tool: edit("/work/kept.txt") },
+    { tool: edit("/work/failed.txt"), status: "failed" },
+    { tool: edit("/home/user/.gemini/antigravity-cli/brain/$SESSION/implementation_plan.md") },
+    { text: "All " }, { text: "done.\n" }
+  ] });
+  const job = json(...task, "do it");
+  assert.equal(job.exitCode, 0);
+  assert.equal(job.status, "completed");
+  assert.equal(job.finalMessage, "All done.\n");
+  assert.deepEqual(job.touchedFiles, ["/work/kept.txt"]);
+  assert.equal(job.network, "native");
+  assert.deepEqual(job.notes, []);
+  assert.equal(job.resumeCommand, "agy --conversation " + job.remoteSessionId);
+  assert.deepEqual(sessions().map(({ argv }) => argv), [["acp"]]);
+  assert.deepEqual(methods().slice(1), [
+    ["session/new", { cwd, mcpServers: [] }],
+    ["session/set_mode", { sessionId: job.remoteSessionId, modeId: "auto" }],
+    ["session/prompt", { sessionId: job.remoteSessionId, prompt: [{ type: "text", text: "do it" }] }]
+  ]);
+  const log = fs.readFileSync(job.logFile, "utf8");
+  for (const text of ["Thinking it over.", "Looking around.", "Tool failed: File failed.txt"]) assert.ok(log.includes(text), text);
+  assert.match(fs.readFileSync(job.logFile.replace(/\.log$/, ".events.ndjson"), "utf8"), /"stopReason":"end_turn"/);
+});
+
+test("results show the model and level agy reports next to the request", () => {
+  const { json } = fixture();
+  function shown(...args) {
+    const job = json(...task, ...args, "go");
+    const line = readJob(job.jobId).output.rendered.match(/Model: .*/)[0];
+    return [job.model, job.effectiveModel, job.effort, job.effectiveEffort, line];
+  }
+  assert.deepEqual(shown(), [null, "gemini-4-neon-high", null, "high",
+    "Model: gemini-4-neon-high (inherited) | Effort: high (inherited)"]);
+  assert.deepEqual(shown("--model", "gemini-4-neon-low"), ["gemini-4-neon-low", "gemini-4-neon-low", null, "low",
+    "Model: gemini-4-neon-low | Effort: low (inherited)"]);
+  assert.deepEqual(shown("--model", "gemini-4-neon-low", "--effort", "medium"),
+    ["gemini-4-neon-low", "gemini-4-neon-medium", "medium", "medium",
+      "Model: gemini-4-neon-medium (requested gemini-4-neon-low) | Effort: medium"]);
+});
+
+test("resuming by job ID, UUID and --resume-last sets the mode and settings again", () => {
+  const { cwd, json, methods } = fixture();
+  const first = json(...task, "--model", "gemini-4-neon-low", "--effort", "medium", "first");
+  const sessionId = first.remoteSessionId;
+  for (const resume of [["--resume", first.jobId], ["--resume", sessionId], ["--resume-last"]]) {
+    const before = methods().length;
+    assert.equal(json(...task, ...resume, "next").remoteSessionId, sessionId);
+    assert.deepEqual(methods().slice(before + 1), [
+      ["session/resume", { cwd, mcpServers: [], sessionId }],
+      ["session/set_mode", { sessionId, modeId: "auto" }],
+      ["session/set_model", { sessionId, modelId: "gemini-4-neon-low" }],
+      ["session/set_config_option", { sessionId, configId: "thought_level", value: "medium" }],
+      ["session/prompt", { sessionId, prompt: [{ type: "text", text: "next" }] }]
+    ]);
+  }
+});
+
+test("native and full leave the mode alone, full skips permissions and added directories are passed on", () => {
+  const { cwd, json, methods, sessions } = fixture();
+  assert.equal(json(...task, "--mode", "native", "go").status, "completed");
+  assert.equal(json(...task, "--mode", "full", "--add-dir", "one dir", "--add-dir", "two", "go").status, "completed");
+  assert.ok(methods().every(([method]) => method !== "session/set_mode"));
+  assert.deepEqual(sessions().map(({ argv }) => argv), [
+    ["acp"],
+    ["acp", "--add-dir", path.join(cwd, "one dir"), "--add-dir", path.join(cwd, "two"), "--dangerously-skip-permissions"]
+  ]);
+});
+
+for (const [name, method, error, failureKind, args] of [
+  ["a refused mode", "session/set_mode", { code: -32602, message: "Unknown mode: auto" }, "other", []],
+  ["an unknown model", "session/set_model", { code: -32602, message: "Unknown model ID: new-one" }, "model_not_found", ["--model", "new-one"]],
+  ["a refused effort", "session/set_config_option",
+    { code: -32602, message: 'Thinking level "odd" is not offered for model "Gemini Neon"' }, "other", ["--effort", "odd"]],
+  ["a missing login", "session/new", { code: -32000, message: "Authentication required" }, "unauthorized", []]
+]) {
+  test(`${name} fails with agy's own error before any prompt`, () => {
+    const { json, methods } = fixture({ errors: { [method]: error } });
+    const job = json(...task, ...args, "go");
+    assert.equal(job.exitCode, 1);
+    assert.equal(job.status, "failed");
+    assert.equal(job.failureKind, failureKind);
+    assert.equal(job.errorMessage, error.message);
+    assert.equal(job.network, "native");
+    assert.deepEqual(job.notes, failureKind === "unauthorized" ? ["Run `agy login` to sign in."] : []);
+    assert.equal(methods().at(-1)[0], method);
+    assert.equal(job.remoteSessionId === null, method === "session/new");
+  });
+}
+
+test("readonly and reviews are refused without starting agy or creating a job", () => {
+  const { cwd, cli, log } = fixture();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "new.txt"), "content");
+  function refused(pattern, ...args) {
+    const result = cli(...args);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, pattern);
+    assert.doesNotMatch(result.stderr, /--adversarial/);
+  }
+  refused(/readonly mode.*no read-only mode/, ...task, "--mode", "readonly", "go");
+  config({ targets: { agy: { mode: "readonly" } } });
+  refused(/readonly mode.*no read-only mode/, ...task, "go");
+  for (const args of [[], ["--adversarial"], ["--adversarial", "--mode", "native"]]) {
+    refused(/does not support reviews.*no read-only mode/, "review", "--target", "agy", ...args);
+  }
+  assert.deepEqual(log(), []);
+  assert.deepEqual(listJobs(), []);
+});
+
+test("a declined command is recorded in full and explains an empty answer", () => {
+  const { json, log } = fixture({ turn: [
+    { text: "I will create the file." },
+    permission({ kind: "execute", title: "touch cmd.txt", rawInput: { CommandLine: command } })
+  ] });
+  const job = json(...task, "go");
+  assert.equal(job.status, "completed");
+  assert.equal(job.exitCode, 0);
+  const [denial] = readJob(job.jobId).denials;
+  assert.equal(denial.action, command);
+  assert.equal(denial.status, "unhandled_request");
+  assert.equal(denial.source, "session/request_permission");
+  assert.equal(denial.rationale, null);
+  assert.deepEqual(denial.raw._meta, autoReview);
+  assert.deepEqual(log().at(-1).result, { outcome: { outcome: "selected", optionId: "deny" } });
+  assert.equal(job.finalMessage, "");
+  assert.deepEqual(job.notes, ["The turn ended after a permission request was declined."]);
+});
+
+test("a declined edit names its path, an answer needs no note and unknown requests get an error", () => {
+  const { json, log } = fixture({ turn: [
+    permission(edit("/etc/hosts")), { request: "fs/read_text_file", params: { path: "/etc/passwd" } }, { text: "Stopped." }
+  ] });
+  const job = json(...task, "go");
+  assert.deepEqual(job.denials.map(({ action, source }) => [action, source]),
+    [["/etc/hosts", "session/request_permission"], ["fs/read_text_file", "fs/read_text_file"]]);
+  assert.equal(log().at(-1).error.code, -32601);
+  assert.equal(job.finalMessage, "Stopped.");
+  assert.deepEqual(job.notes, []);
+});
+
+test("questions are returned with every option", () => {
+  const text = "\nTabs or spaces?\n- [1] Spaces\n- [2] Tabs\n";
+  const { json } = fixture({ turn: [
+    { tool: { name: "ask_question", kind: "other", title: "Run ask_question", rawInput: { questions: [
+      { question: "Tabs or spaces?", options: ["Spaces", "Tabs"], is_multi_select: false }, { question: "Why?" }
+    ] } }, status: "pending" },
+    { text }
+  ] });
+  const job = json(...task, "go");
+  assert.deepEqual(job.pendingQuestions.map(({ timestamp, ...question }) => question), [
+    { delivery: "sync", id: null, header: null, question: "Tabs or spaces?", isBlocking: true,
+      options: [{ label: "Spaces", description: null }, { label: "Tabs", description: null }] },
+    { delivery: "sync", id: null, header: null, question: "Why?", isBlocking: true, options: null }
+  ]);
+  assert.equal(job.finalMessage, text);
+});
+
+for (const [name, scenario, method] of [
+  ["a running turn, whatever agy reports", { turn: [{ text: "Partial." }, { hold: true }], stopReason: "end_turn" }, "session/prompt"],
+  ["a session that is still starting", { silent: ["session/new"] }, "session/new"],
+  ["an agy that no longer responds", { turn: [{ text: "Partial." }, { hold: true }], deaf: true }, "session/prompt"]
+]) {
+  test(`cancel stops ${name}`, async () => {
+    const { cwd, env, methods, sessions } = fixture(scenario);
+    const child = spawn(process.execPath, [SCRIPT, ...task, "go"], { cwd, env, stdio: "ignore" });
+    const exited = once(child, "exit");
+    for (let i = 0; i < 200 && methods().at(-1)?.[0] !== method; i++) await sleep(20);
+    const start = Date.now();
+    // In this process, so that the exited child is reaped while cancel waits.
+    const { data: job } = await main(["cancel", "--cwd", cwd], [agy]);
+    assert.equal(job.status, "cancelled", job.errorMessage);
+    assert.equal(job.failureKind, null);
+    assert.equal(job.errorMessage, null);
+    assert.ok(Date.now() - start < 2800);
+    assert.throws(() => process.kill(sessions()[0].pid, 0), { code: "ESRCH" });
+    await exited;
+    const turn = method === "session/prompt";
+    assert.deepEqual(methods().at(-1), turn ? ["session/cancel", { sessionId: job.remoteSessionId }] : [method, { cwd, mcpServers: [] }]);
+    assert.equal(job.finalMessage, turn ? "Partial." : "");
+    assert.equal(Boolean(job.resumeCommand), turn);
+  });
+}
+
+for (const [name, scenario, failureKind, pattern] of [
+  ["a process that exits", { turn: [{ exit: 3, stderr: "panic: lost" }] }, "runtime_exited", /exited \(3\)\.\npanic: lost/],
+  ["output that is not JSON", { turn: [{ raw: "Updating..." }, { hold: true }] }, "runtime_exited", /not JSON: Updating\.\.\./],
+  ["another stop reason", { stopReason: "max_tokens" }, "other", /max_tokens/],
+  ["a failed prompt", { errors: { "session/prompt": { code: -32603, message: "Internal error", data: { details: "quota" } } } },
+    "other", /Internal error\n.*quota/]
+]) {
+  test(`${name} fails the job and keeps the session`, () => {
+    const job = fixture({ ...scenario, turn: [{ tool: edit("/work/kept.txt") }, ...(scenario.turn ?? [])] }).json(...task, "go");
+    assert.equal(job.status, "failed");
+    assert.equal(job.failureKind, failureKind);
+    assert.match(job.errorMessage, pattern);
+    assert.ok(job.resumeCommand);
+    if (!scenario.errors) assert.deepEqual(job.touchedFiles, ["/work/kept.txt"]);
+  });
+}
+
+test("a turn that agy reports as cancelled is cancelled", () => {
+  assert.equal(fixture({ stopReason: "cancelled" }).json(...task, "go").status, "cancelled");
+});
+
+test("a failed write loses no output that agy sends before it exits", () => {
+  const { json } = fixture({ turn: [
+    { closeInput: true }, { request: "fs/read_text_file", params: { path: "/etc/passwd" } },
+    { text: "Partial." }, { tool: edit("/work/kept.txt") }, { exit: 3 }
+  ] });
+  const job = json(...task, "go");
+  assert.equal(job.failureKind, "runtime_exited");
+  assert.match(job.errorMessage, /exited \(3\)/);
+  assert.equal(job.denials.length, 1);
+  assert.deepEqual(job.touchedFiles, ["/work/kept.txt"]);
+});
+
+test("a missing agy is reported with where to get it", () => {
+  const { env, json } = fixture();
+  env.PATH = makeTempDir();
+  const job = json(...task, "go");
+  assert.equal(job.failureKind, "cli_unavailable");
+  assert.match(job.errorMessage, /antigravity\.google/);
+});
+
+test("only a network setting the user made is reported as ineffective", () => {
+  const { json } = fixture();
+  const notes = (...args) => json(...task, ...args, "go").notes;
+  assert.deepEqual(notes(), []);
+  for (const value of ["on", "off"]) assert.match(notes("--network", value).join(), /--network had no effect/);
+  assert.deepEqual(notes("--resume-last"), []);
+  config({ targets: { agy: { network: "off" } } });
+  assert.match(notes().join(), /--network had no effect/);
+});
+
+test("agy gets the delegation depth and no host identity", () => {
+  const { env, json, log } = fixture();
+  Object.assign(env, { OZ_HOST: "claude", OZ_HOST_SESSION_ID: "outer", OZ_TRANSCRIPT_PATH: "transcript", OZ_DEPTH: "1" });
+  assert.equal(json(...task, "go").status, "completed");
+  for (const entry of log().filter(entry => entry.argv)) {
+    assert.equal(entry.env.OZ_DEPTH, "2");
+    assert.ok(Object.keys(entry.env).every(key => !/HOST|TRANSCRIPT/.test(key)));
+  }
+});
+
+test("setup without a target succeeds when any target is ready", () => {
+  for (const [codex, signedIn, all, only] of [
+    ["review-ok", false, 0, 1], ["logged-out", true, 0, 0], ["logged-out", false, 1, 1]
+  ]) {
+    const { bin, cli } = fixture({ signedIn });
+    installFakeCodex(bin, codex);
+    const result = cli("setup");
+    assert.equal(result.status, all);
+    assert.match(result.stdout, /^codex \|/m);
+    assert.match(result.stdout, signedIn ? /^agy \| agy 1\.6\.2 \| Signed in as/m : /^agy \|.*run 'agy login'/m);
+    assert.equal(cli("setup", "--target", "agy").status, only);
+  }
+});
+
+test("a task ends after its agy process and reports the model ID agy lists, with the level it runs at", async () => {
+  const { cwd, env, sessions } = fixture();
+  async function reported(model, effort) {
+    let last;
+    const none = () => {};
+    await agy.runTask({
+      jobId: "job-00000000", cwd, workspaceRoot: cwd, prompt: "go", mode: "auto", network: "on", requestedNetwork: null,
+      addDirs: [], model, effort, resumeRemoteSessionId: null, outputSchema: null, depth: 1, env,
+      signal: new AbortController().signal
+    }, {
+      onRemoteSession: session => { last = session; },
+      onProgress: none, onEvent: none, onLog: none, onDenial: none, onQuestion: none
+    });
+    // The end of the task frees the session for another run.
+    assert.throws(() => process.kill(sessions().at(-1).pid, 0), { code: "ESRCH" });
+    return [last.model, last.effort];
+  }
+  assert.deepEqual(await reported(null, null), ["gemini-4-neon-high", "high"]);
+  assert.deepEqual(await reported("gemini-4-neon-low", null), ["gemini-4-neon-low", "low"]);
+  assert.deepEqual(await reported("gemini-4-neon-low", "medium"), ["gemini-4-neon-medium", "medium"]);
+  assert.deepEqual(await reported("gemini-pro-orchestrator", null), ["gemini-pro-orchestrator", "high"]);
+});

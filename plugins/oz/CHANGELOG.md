@@ -1,6 +1,13 @@
 <!-- Modified for oz. -->
 # Changelog
 
+## 0.2.0
+
+- Added Antigravity (`agy`) as a second target for tasks, in preview. Use `/oz:agy` or ask for it by name. It resumes sessions, cancels jobs and returns denials and questions as Codex tasks do.
+- `agy` runs in `auto`, `native` and `full`. oz refuses `readonly` and reviews for it, because `agy` has no read-only mode that it enforces.
+- `targets.agy` in the oz configuration sets defaults for `agy` tasks.
+- `oz setup` without `--target` checks both targets and succeeds when either is ready.
+
 ## 0.1.1
 
 - Results show the model and effort Codex reported, next to the requested values. `--json` adds `effectiveModel` and `effectiveEffort`.
