@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Delegate tasks to external coding agents and manage their sessions.",
-    "version": "0.1.0"
+    "version": "0.1.1"
   },
   "plugins": [
     {
       "name": "oz",
       "description": "Delegate tasks to external coding agents and manage their sessions.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "source": "./plugins/oz"
     }
   ]
