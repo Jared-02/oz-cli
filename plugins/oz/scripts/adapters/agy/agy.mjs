@@ -1,5 +1,6 @@
 import { agentEnv } from "../../core/config.mjs";
 import { binaryAvailable } from "../../lib/process.mjs";
+import { deferredAnswer } from "../../lib/text.mjs";
 import { AcpClient, AcpError } from "./acp.mjs";
 
 const PHASES = { execute: "running", edit: "editing", delete: "editing", move: "editing" };
@@ -53,7 +54,9 @@ class Turn {
     this.messageIds = new Set();
     /** The end of the answer, when it has the form agy gives an error that ended the turn. */
     this.error = "";
-    this.declined = false;
+    this.questionCalls = new Set();
+    /** The last permission request oz declined, until agy says more. */
+    this.declined = null;
     this.touchedFiles = new Set();
   }
 
@@ -93,7 +96,7 @@ class Turn {
         if (this.answer.length > this.logged) this.callbacks.onLog("Assistant message", this.answer.slice(this.logged));
         this.logged = this.answer.length;
         this.callbacks.onProgress({ message: "Tool started: " + event.title, phase: PHASES[event.kind] ?? "investigating" });
-        if (event.name === "ask_question") this.ask(event.rawInput.questions);
+        if (event.name === "ask_question") this.ask(event);
         break;
       case "tool_call_update":
         this.error = "";
@@ -109,6 +112,7 @@ class Turn {
 
   addText(text, messageId) {
     this.answer += text;
+    if (text.trim()) this.declined = null;
     // agy 1.6.2 has no structured signal for an error within a turn. It sends the
     // error as one more message, whole in a single chunk, and reports end_turn.
     // Its model's own text never had this form: later messages begin with two
@@ -123,12 +127,13 @@ class Turn {
     this.thoughts = "";
   }
 
-  ask(questions) {
-    for (const { question, options } of questions) {
+  ask({ toolCallId, rawInput }) {
+    this.questionCalls.add(toolCallId);
+    for (const { question, options, is_multi_select } of rawInput.questions) {
       this.callbacks.onQuestion({
         delivery: "sync", id: null, header: null, question,
         options: options?.map(label => ({ label, description: null })) ?? null,
-        isBlocking: true, timestamp: new Date().toISOString()
+        isMultiSelect: is_multi_select, isBlocking: null, timestamp: new Date().toISOString()
       });
     }
   }
@@ -141,19 +146,31 @@ class Turn {
   }
 
   reply({ method, params }) {
+    if (method === "elicitation/create" && this.questionCalls.has(params.toolCallId)) return this.defer(params);
     const tool = params?.toolCall;
     const paths = tool?.locations?.map(({ path }) => path).join(", ");
-    this.declined = true;
     this.callbacks.onDenial({
       status: "unhandled_request", source: method, rationale: null,
-      action: tool?.rawInput?.CommandLine || paths || tool?.title || method,
+      action: tool?.rawInput?.CommandLine || paths || tool?.title || [method, params?.message].filter(Boolean).join(" "),
       raw: params, timestamp: new Date().toISOString()
     });
+    if (method === "elicitation/create") return { result: { action: "decline" } };
     if (method !== "session/request_permission") {
       return { error: { code: -32601, message: "Unsupported client request: " + method } };
     }
+    this.declined = params;
     const option = params.options.find(({ kind }) => kind === "reject_once");
     return { result: { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } } };
+  }
+
+  /**
+   * Answers in the free-form field, <question>_other, that agy adds to each question.
+   * Were the form declined, agy would tell its model that the user skipped the question.
+   */
+  defer({ requestedSchema }) {
+    const fields = Object.keys(requestedSchema.properties).filter(name => name.endsWith("_other"));
+    if (!fields.length) return { result: { action: "decline" } };
+    return { result: { action: "accept", content: Object.fromEntries(fields.map(name => [name, deferredAnswer])) } };
   }
 }
 
@@ -242,8 +259,12 @@ async function runTask(request, callbacks) {
       "The error may name another cause.");
   }
   if (result.failureKind === "runtime_exited" && client.stderr) result.errorMessage += "\n" + client.stderr;
-  if (result.status === "completed" && turn.declined && !turn.answer) {
+  if (result.status === "completed" && turn.declined) {
     result.notes.push("The turn ended after a permission request was declined.");
+    if (turn.declined._meta?.antigravity?.autoReview?.decision === "escalated") {
+      result.notes.push("agy's automatic reviewer passed that request on instead of deciding it. " +
+        "It may ask again after an approval is relayed.");
+    }
   }
   result.remoteSessionId = turn.sessionId;
   result.finalMessage = turn.answer;

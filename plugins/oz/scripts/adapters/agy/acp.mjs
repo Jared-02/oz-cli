@@ -102,7 +102,10 @@ export class AcpClient {
 
   initialize() {
     return this.request("initialize", {
-      protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "oz", version: manifest.version }
+      protocolVersion: 1,
+      // Without it agy writes a question as text and ends the turn.
+      clientCapabilities: { elicitation: { form: {} } },
+      clientInfo: { name: "oz", version: manifest.version }
     });
   }
 

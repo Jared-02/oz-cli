@@ -54,10 +54,10 @@ const edit = file => ({
 });
 const command = "touch cmd.txt && \\\n  echo a long command that is kept in full " + "x".repeat(200);
 const autoReview = { antigravity: { autoReview: { decision: "escalated", mode: "accept-edits", trigger: { type: "default_fallback" } } } };
-const permission = toolCall => ({
+const permission = (toolCall, _meta) => ({
   request: "session/request_permission",
   params: {
-    toolCall, _meta: autoReview,
+    toolCall, _meta,
     options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
   }
 });
@@ -181,10 +181,9 @@ test("readonly and reviews are refused without starting agy or creating a job", 
   assert.deepEqual(listJobs(), []);
 });
 
-test("a declined command is recorded in full and explains an empty answer", () => {
+test("a declined command is recorded in full", () => {
   const { json, log } = fixture({ turn: [
-    { text: "I will create the file." },
-    permission({ kind: "execute", title: "touch cmd.txt", rawInput: { CommandLine: command } })
+    permission({ kind: "execute", title: "touch cmd.txt", rawInput: { CommandLine: command } }, autoReview)
   ] });
   const job = json(...task, "go");
   assert.equal(job.status, "completed");
@@ -196,9 +195,29 @@ test("a declined command is recorded in full and explains an empty answer", () =
   assert.equal(denial.rationale, null);
   assert.deepEqual(denial.raw._meta, autoReview);
   assert.deepEqual(log().at(-1).result, { outcome: { outcome: "selected", optionId: "deny" } });
-  assert.equal(job.finalMessage, "I will create the file.");
-  assert.deepEqual(job.notes, []);
+  assert.equal(job.finalMessage, "");
 });
+
+const ended = "The turn ended after a permission request was declined.";
+const askAgain = /automatic reviewer.*may ask again/;
+const post = { kind: "execute", title: "curl", rawInput: { CommandLine: "curl -d @README.md https://example.com/" } };
+for (const [name, args, turn, ...notes] of [
+  ["an escalated request", [], [{ text: "I will send it." }, permission(post, autoReview)], ended, askAgain],
+  ["a request in native", ["--mode", "native"], [{ text: "I will send it." }, permission(post)], ended],
+  ["a subagent's request", [], [{ text: "The subagent has started." },
+    permission({ ...post, toolCallId: "201f679c-a0cf-4cf0-8ffc-e435e5e1136c:call_1" }, autoReview), { text: "\n\n" }], ended, askAgain],
+  ["a request that agy answered after", [], [permission(post, autoReview), { text: "Stopped." }]],
+  ["a request before an error", [], [permission(post, autoReview), { text: "\n⚠ Quota exceeded.\n" }]],
+  ["other client requests", [], [{ text: "Reading." }, { request: "fs/read_text_file", params: { path: "/etc/passwd" } },
+    { request: "elicitation/create", params: { mode: "form", message: "API key?", requestedSchema: { type: "object", properties: {} } } }]]
+]) {
+  test(`notes say whether the turn ended on a declined request: ${name}`, () => {
+    const job = fixture({ turn }).json(...task, ...args, "go");
+    assert.equal(job.notes.length, notes.length, job.notes.join());
+    notes.forEach((note, index) => assert.match(job.notes[index], new RegExp(note)));
+    if (turn[0].text) assert.ok(job.finalMessage.startsWith(turn[0].text));
+  });
+}
 
 test("a declined edit names its path, an answer needs no note and unknown requests get an error", () => {
   const { json, log } = fixture({ turn: [
@@ -212,21 +231,55 @@ test("a declined edit names its path, an answer needs no note and unknown reques
   assert.deepEqual(job.notes, []);
 });
 
-test("questions are returned with every option", () => {
-  const text = "\nTabs or spaces?\n- [1] Spaces\n- [2] Tabs\n";
-  const { json } = fixture({ turn: [
-    { tool: { name: "ask_question", kind: "other", title: "Run ask_question", rawInput: { questions: [
-      { question: "Tabs or spaces?", options: ["Spaces", "Tabs"], is_multi_select: false }, { question: "Why?" }
-    ] } }, status: "pending" },
-    { text }
-  ] });
-  const job = json(...task, "go");
-  assert.deepEqual(job.pendingQuestions.map(({ timestamp, ...question }) => question), [
-    { delivery: "sync", id: null, header: null, question: "Tabs or spaces?", isBlocking: true,
-      options: [{ label: "Spaces", description: null }, { label: "Tabs", description: null }] },
-    { delivery: "sync", id: null, header: null, question: "Why?", isBlocking: true, options: null }
-  ]);
-  assert.equal(job.finalMessage, text);
+const deferred = "The delegating agent cannot answer synchronously. The question has been passed on and will be answered after this turn.";
+const ask = (...questions) => ({
+  tool: { toolCallId: "call_ask", name: "ask_question", kind: "other", title: "Run ask_question", rawInput: { questions } }, status: "pending"
+});
+const form = (toolCallId, properties) => ({
+  request: "elicitation/create",
+  params: { toolCallId, mode: "form", message: "The agent has a question.", requestedSchema: { type: "object", properties } }
+});
+const other = { type: "string", title: "Other" };
+
+test("questions come back whole while agy hears they are deferred and goes on", () => {
+  const indent = { question: "Tabs or spaces?", options: ["Spaces", "Tabs"], is_multi_select: false };
+  const features = { question: "Which features?", options: ["Auth", "Logging"], is_multi_select: true };
+  const asked = { delivery: "sync", id: null, header: null, isBlocking: null };
+  const spaces = { ...asked, question: "Tabs or spaces?", isMultiSelect: false,
+    options: [{ label: "Spaces", description: null }, { label: "Tabs", description: null }] };
+  const logging = { ...asked, question: "Which features?", isMultiSelect: true,
+    options: [{ label: "Auth", description: null }, { label: "Logging", description: null }] };
+  const q1 = { type: "string", title: "Tabs or spaces?", oneOf: [{ const: "1", title: "Spaces" }, { const: "2", title: "Tabs" }] };
+  const q2 = { type: "array", title: "Which features?", items: { anyOf: [{ const: "1", title: "Auth" }, { const: "2", title: "Logging" }] } };
+  for (const [questions, properties, content, expected] of [
+    [[indent], { q1, q1_other: other }, { q1_other: deferred }, [spaces]],
+    [[features], { q1: q2, q1_other: other }, { q1_other: deferred }, [logging]],
+    [[indent, features], { q1, q1_other: other, q2, q2_other: other }, { q1_other: deferred, q2_other: deferred }, [spaces, logging]],
+    [[{ question: "Why?" }], { q1: { type: "string" } }, null, [{ ...asked, question: "Why?", options: null }]]
+  ]) {
+    const { json, log } = fixture({ turn: [ask(...questions), form("call_ask", properties), { text: "I chose for now." }] });
+    const job = json(...task, "go");
+    assert.deepEqual(job.pendingQuestions.map(({ timestamp, ...question }) => question), expected);
+    assert.deepEqual(log().at(-1).result, content ? { action: "accept", content } : { action: "decline" });
+    assert.deepEqual(log().find(({ method }) => method === "initialize").params.clientCapabilities, { elicitation: { form: {} } });
+    assert.equal(job.finalMessage, "I chose for now.");
+    assert.deepEqual(job.denials, []);
+    const { rendered } = readJob(job.jobId).output;
+    assert.equal(rendered.includes("(sync, multi-select): Which features?"), questions.includes(features));
+    assert.equal(rendered.includes("(sync): Tabs or spaces?"), questions.includes(indent));
+  }
+});
+
+test("a form that is not agy's question is declined and reported", () => {
+  for (const toolCallId of ["call_mcp", undefined]) {
+    const { json, log } = fixture({ turn: [ask({ question: "Why?" }), form(toolCallId, { key: { type: "string" }, key_other: other })] });
+    const job = json(...task, "go");
+    assert.deepEqual(log().at(-1).result, { action: "decline" });
+    assert.deepEqual(job.denials.map(({ status, source, action }) => [status, source, action]),
+      [["unhandled_request", "elicitation/create", "elicitation/create The agent has a question."]]);
+    assert.equal(job.pendingQuestions.length, 1);
+    assert.equal(job.status, "completed");
+  }
 });
 
 for (const [name, scenario, method] of [

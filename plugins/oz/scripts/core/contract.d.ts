@@ -43,6 +43,8 @@ export interface PendingQuestion {
   header: string | null;
   question: string;
   options: Array<{ label: string; description: string | null }> | null;
+  /** Whether several options can be chosen. Set only when the target reports it. */
+  isMultiSelect?: boolean;
   isBlocking: boolean | null;
   timestamp: string;
 }
