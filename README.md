@@ -16,16 +16,16 @@
   </p>
 </div>
 
-oz connects Claude Code to the local Codex CLI. When you ask, with a `/oz:*` command or in plain words, it hands a task or review to Codex, tracks the job and brings back the result.
+oz connects Claude Code to the local Codex CLI and, in preview, to Antigravity's `agy`. When you ask, with a `/oz:*` command or in plain words, it hands over a task or review, tracks the job and brings back the result.
 
-- **Runs only when you ask.** Nothing in oz starts a delegation on its own, because each one spends your Codex quota.
-- **Resumes the exact session.** Each task keeps its Codex session, and `--resume <job-id>` continues it with the same context, working directory and settings.
-- **Brings back results, not transcripts.** The result carries the answer, changed files, approval denials and Codex's questions. The full event stream stays in a log file you can open.
+- **Runs only when you ask.** Nothing in oz starts a delegation on its own, because each one spends your own quota.
+- **Resumes the exact session.** Each task keeps its session, and `--resume <job-id>` continues it with the same context, working directory and settings.
+- **Brings back results, not transcripts.** The result carries the answer, changed files, approval denials and the agent's questions. The full event stream stays in a log file you can open.
 - **Keeps your Codex setup.** Model and effort you leave unset come from your Codex configuration, and new model IDs pass straight through.
 
 ## Install in Claude Code
 
-You need Node.js 18.18 or later and a signed-in Codex CLI. Install Codex with `npm install -g @openai/codex` and sign in with `codex login`. In Claude Code, run these commands in order.
+You need Node.js 18.18 or later and at least one signed-in CLI. Install Codex with `npm install -g @openai/codex` and sign in with `codex login`. For Antigravity, [install `agy`](https://antigravity.google/docs/install) and sign in with `agy login`. You can use either one alone. In Claude Code, run these commands in order.
 
 ```text
 /plugin marketplace add Jared-02/oz-cli
@@ -39,12 +39,13 @@ You need Node.js 18.18 or later and a signed-in Codex CLI. Install Codex with `n
 | Example | What it does |
 | --- | --- |
 | `/oz:codex Fix the login redirect loop` | Starts a Codex task in the current workspace. |
-| `/oz:review --base main Check for lost writes` | Reviews the branch against `main` with a specific focus. |
+| `/oz:agy Find out why the nightly build is slow` | Starts an Antigravity task (preview). |
+| `/oz:review --base main Check for lost writes` | Has Codex review the branch against `main` with a specific focus. |
 | `/oz:sessions --limit 5` | Lists recent jobs and their IDs. |
 | `/oz:status job-3a82f6c1 --wait` | Waits for one job. Omit the ID and `--wait` to list active and recent jobs. |
 | `/oz:result job-3a82f6c1 --verbose` | Shows the result, readable log and path to the raw events. |
 | `/oz:cancel job-3a82f6c1` | Stops the selected job. |
-| `/oz:setup` | Checks CLI availability, login and inherited settings. |
+| `/oz:setup` | Checks CLI availability and login, and the settings Codex runs inherit. |
 | `/oz:transfer` | Imports the current Claude Code transcript into Codex and gives its native resume command. Use `--source <path>` for another transcript under `~/.claude/projects`. |
 
 Plain language works too. “Have Codex fix the login bug using gpt-5.4 with high effort” selects `--model gpt-5.4 --effort high`. A task gets the prompt and repository. Only an explicit transfer imports the conversation.
@@ -65,7 +66,18 @@ Plain language works too. “Have Codex fix the login bug using gpt-5.4 with hig
 | `native` | Uses the sandbox and approval settings from Codex configuration. |
 | `full` | No sandbox or approval checks. |
 
-Reviews accept `readonly` and `native`. Native reviews inherit thread network access (usually off) and ignore `--network`. For tasks, `--network on|off` controls access in `auto` and `readonly`. Repeat `--add-dir <path>` to extend the configured writable roots in `auto`. In `native` mode both overrides apply only to workspace-write sandboxes.
+The table describes Codex. Reviews accept `readonly` and `native`. Native reviews inherit thread network access (usually off) and ignore `--network`. For tasks, `--network on|off` controls access in `auto` and `readonly`. Repeat `--add-dir <path>` to extend the configured writable roots in `auto`. In `native` mode both overrides apply only to workspace-write sandboxes.
+
+## Antigravity (preview)
+
+`agy` changes often. oz drives it through `agy acp` and was verified with `agy` 1.6.2 on Linux (WSL2).
+
+- `auto`, `native` and `full` work. `agy` has no read-only mode that it enforces, so oz refuses `readonly` and reviews for it.
+- In `auto`, `agy` decides for itself when to leave the sandbox. In our runs it did so whenever the prompt asked, including for a deletion outside the workspace, so treat it as less strict than Codex.
+- In `native`, whatever your `agy` permission rules leave open is declined, because nobody is there to approve it.
+- `agy` ends its turn after a denied request or a question. `--resume` continues it.
+- `--network` has no effect. Commands in the sandbox reach the domains your `agy` rules allow.
+- `agy acp` does not apply the model, effort and agent mode saved in your `agy` settings. Set `model` and `effort` under `targets.agy` to choose them. `agy models` lists the model IDs.
 
 ## Configuration and state
 
@@ -79,7 +91,7 @@ For new tasks, explicit flags take precedence over `<workspaceRoot>/.oz.json`, t
 }
 ```
 
-`targets.codex` also accepts `model` and `effort`. Codex validates these values and uses its own configuration when they are unset. `OZ_MAX_DEPTH` overrides `maxDepth` and limits nested delegation to two levels by default.
+Each target, `codex` or `agy`, also accepts `model` and `effort`. The target validates these values and uses its own when they are unset. `OZ_MAX_DEPTH` overrides `maxDepth` and limits nested delegation to two levels by default.
 
 Job records and logs live in `$XDG_DATA_HOME/oz` (default `~/.local/share/oz`) or `%LOCALAPPDATA%\oz` on Windows. `OZ_HOME` overrides this path. oz keeps the latest 200 finished jobs by default and retains all active jobs.
 

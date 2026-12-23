@@ -1,6 +1,6 @@
 # Spec：`agy` 委派适配
 
-> 状态：待实现
+> 状态：已实现，真实调用验收完成（第 8 节）
 > 日期：2026-12-23
 > 依据：[PRD](../prd.md) 的目标与原则。本文写 `agy` 的接入方式、映射和验收。
 > 验证环境：`agy 1.6.2`，Linux（WSL2），个人账号，模型 Gemini Neon（低推理档）
@@ -30,8 +30,8 @@
 | 续接（新进程） | `session/resume` 成功调出原会话，但权限模式重置为 `default` | `--conversation <id>` 成功，上下文保留 |
 | 改动文件 | `kind: edit` 的工具事件带路径和 diff | 只有路径 |
 | `OZ_DEPTH` 传到命令环境 | 是 | 是 |
-| 按次放开网络 | 没有对应参数 | `--settings` 可按域名放行 |
-| 自动模式下申请离开沙箱 | 由 `agy` 自行批准并执行成功 | 未测 |
+| 按次放开网络 | 没有对应参数（`agy acp` 不接受 `--settings`） | `--settings` 可按域名放行 |
+| 自动模式下离开沙箱 | 直接执行成功，不询问 oz | 未测 |
 
 **决定：使用 `agy acp`。** 如实带回拒绝和提问是 oz 的核心要求，而 print 模式会丢失命令和问题原文。代价是无法按次控制网络，见第 4 节。
 
@@ -41,24 +41,29 @@
 
 Antigravity 的 [FAQ](https://antigravity.google/docs/faq) 和[附加条款](https://antigravity.google/terms)允许通过受支持的接口运行未修改的 `agy`，包括从另一个 harness 把它当作工具或子 Agent 调用；禁止在第三方软件中直接使用其 OAuth 凭据、修改或绕过运行时、把它当作裸模型代理。
 
-因此 Adapter 只启动用户安装的 `agy`，不读取、不转发 `~/.gemini` 下的任何凭据。FAQ 点名的是 `agy -p`；`agy acp` 属于“受支持的接口”是我们的理解，没有找到官方逐字说明。发布前再核对一次条款。
+因此 Adapter 只启动用户安装的 `agy`，不读取、不转发 `~/.gemini` 下的任何凭据。FAQ 现在明确允许通过受支持的接口运行未修改的 `agy`，举例包括经 Agent Client Protocol 接入第三方界面，以及从另一个 harness 把它当作工具或子 Agent 调用。0.2.0 发布前（2026-12-23）再次核对，结论不变。
 
 ## 3. 任务流程
 
 1. 以任务的 `cwd` 和 Core 提供的 `env` 启动 `agy acp`；`--add-dir` 逐个传入；`full` 模式加 `--dangerously-skip-permissions`。
 2. 发送 `initialize`，不声明文件和终端能力，由 `agy` 自己读写和执行。
 3. 新任务发送 `session/new`；续接发送 `session/resume`。得到会话 ID 后立即调用 `onRemoteSession`，让会话锁和取消生效。
-4. 按第 4 节设置模式、模型和推理档。续接时也要重新设置模式。
+4. 按第 4 节设置模式、模型和推理档。续接会把三者都重置为默认值，因此每次都要重新设置。
 5. 发送 `session/prompt`，收集事件直到该请求返回。
-6. 关闭标准输入，等待进程退出。
+6. 关闭标准输入，等待进程退出。`agy` 1.6.2 需要 1–4 秒，最多等 10 秒，超时则强制结束。会话在轮次返回前已经保存，此后强制结束仍能带完整上下文续接（已实测）。进程退出后任务才结束，会话锁随之释放。
 
 会话 ID 是 UUID，符合现有 `--resume` 的校验。原生续接命令为 `agy --conversation <id>`，已确认该参数能打开 ACP 创建的会话。
 
 ### 取消
 
-收到 `signal` 后发送 `session/cancel`，等待 `cancelled` 后关闭进程。不能靠向 `agy acp` 发送 `SIGTERM` 代替：探测中有一次这样做，未完成的轮次被报告为正常的 `end_turn`。
+收到 `signal` 后发送 `session/cancel`，等待 `cancelled` 后关闭进程。轮次尚未开始时没有可取消的请求，直接关闭标准输入。从收到 `signal` 起最多 2 秒，`agy` 没有响应或没有退出就强制结束，早于 `oz cancel` 强制结束 oz 的 3 秒。不能靠向 `agy acp` 发送 `SIGTERM` 代替：探测中有一次这样做，未完成的轮次被报告为正常的 `end_turn`。
 
-进程外兜底 `cancel(job)` 返回“没有可中断的共享轮次”，因为每个任务独占进程。
+进程外兜底 `cancel(job)` 返回“没有可中断的共享轮次”，因为每个任务独占进程。oz 自己被强制结束时（如 SessionEnd 的时间限制），`agy` 因标准输入关闭而退出：实测 1 秒内退出，正在执行的命令一起结束。这种情况下任务记录为 `cancelled`，保留已写入的拒绝和提问，但没有答复和 `touchedFiles`，因为 Adapter 在任务结束时才交回这两项。
+
+### 后台命令与子 Agent
+
+- Agent 留在后台的命令会让轮次保持打开：实测中答复已经写完，`session/prompt` 仍等到该命令结束才返回。oz 不提前收尾，任务保持 `running`，可以取消。
+- 轮次会等待子 Agent（`invoke_subagent`）。它们的文件修改不出现在父会话的事件里，因此不在 `touchedFiles` 中。
 
 ## 4. 参数映射
 
@@ -68,18 +73,18 @@ Antigravity 的 [FAQ](https://antigravity.google/docs/faq) 和[附加条款](htt
 |---|---|---|
 | `auto` | `session/set_mode: auto` | 工作区编辑和沙箱内命令自动通过；离开沙箱由 `agy` 自动审查 |
 | `readonly` | 不支持，直接报错 | 没有可强制的只读模式，见第 7 节 |
-| `native` | 不调用 `set_mode` | 使用用户的权限规则。ACP 会话实测从 `default` 开始；是否读取用户保存的 `agentMode` 尚未确认 |
-| `full` | `--dangerously-skip-permissions` | 未实测 |
+| `native` | 不调用 `set_mode` | 使用用户的权限规则，实测在 ACP 下生效。会话总是从 `default` 模式开始，不应用用户保存的 `agentMode`。规则没有覆盖的操作由 oz 拒绝，续接后也一样 |
+| `full` | `--dangerously-skip-permissions` | 实测可联网、可写工作区外的文件、可提交 Git |
 
 `auto` 不可用时（企业账号、系统不支持沙箱等），如果 `set_mode` 报错，原样返回错误，不自动换成其他模式。
 
 ### 网络
 
-沙箱内的命令默认不能联网，只能访问用户在 `agy` 权限规则里放行的域名。自动模式下，Agent 可以申请在沙箱外执行命令，实测由 `agy` 批准后联网成功。
+沙箱内的命令默认不能联网，只能访问用户在 `agy` 权限规则里放行的域名（实测：规则 `read_url(example.com)` 使该域名返回 200，其他域名返回 403）。自动模式下，Agent 可以在沙箱外执行命令，实测联网成功。
 
 oz 在 ACP 下既不能打开也不能强制关闭网络，因此：
 
-- 任务记录的 `network` 写为 `native`，不声称是 `on` 或 `off`。
+- 任务记录的 `network` 从创建起就是 `native`，不声称是 `on` 或 `off`。
 - 用户显式传入 `--network on` 或 `off` 时，结果注明该参数未生效。
 - 默认值不产生提示，以免每次结果都带一条无用信息。
 
@@ -87,22 +92,22 @@ oz 在 ACP 下既不能打开也不能强制关闭网络，因此：
 
 - `--model` 原样传给 `session/set_model`。它接受 `agy models` 列出的 ID；未知 ID 会返回原生错误，如 `Unknown model ID: no-such-model`。
 - `--effort` 原样传给 `session/set_config_option` 的 `thought_level`，在模型之后设置；不支持的值同样返回原生错误。
-- 两者未指定时都不发送，使用 `agy` 自身的配置。
-- 实际模型和推理档取自会话响应与 `config_option_update`，填入 [Codex 修复 spec](codex-delegation-fixes.md) 第 3 节定义的字段。
+- 两者未指定时都不发送，由 `agy` 决定。`agy acp` 会解析 `settings.json`，但不应用其中保存的 `model`、`effort` 和 `agentMode`：1.6.2 的 ACP 会话总是从 `gemini-4-neon-high` 和 `default` 模式开始。oz 不读取该文件代为补上；用户可以在 oz 配置的 `targets.agy` 中设置 `model` 和 `effort`。
+- 实际模型和推理档取自会话响应与 `config_option_update`，填入 [Codex 修复 spec](codex-delegation-fixes.md) 第 3 节定义的字段。`agy` 分开报告模型和推理档（`gemini-4-neon` 与 `low`），而 `--model` 接受的是合并后的 ID；后者在 `agy` 的模型列表中时报告它，这样结果里的值可以直接传回 `--model`。
 
 ## 5. 结果映射
 
 | `agy` 事件 | oz 字段 |
 |---|---|
 | `agent_message_chunk` | 拼接为最终答复。最后一次工具调用之后的文本是答复，之前的写入日志 |
-| `tool_call` / `tool_call_update` | 进度与日志；已完成的 `edit` 计入 `touchedFiles`，排除工作区外的 `agy` 自身计划文件 |
+| `tool_call` / `tool_call_update` | 进度与日志；已完成的 `edit` 计入 `touchedFiles`，排除 `agy` 自身的计划文件（位于以会话 ID 命名的目录中） |
 | `session/request_permission` | 以 `reject_once` 选项应答，并写入 `denials[]` |
 | `ask_question` 工具调用 | 写入 `pendingQuestions[]`：`delivery: "sync"`、`isBlocking: true`、选项只有 `label` |
 | `stopReason: end_turn` | `completed` |
 | `stopReason: cancelled` | `cancelled` |
 | 其他 `stopReason` 或 JSON-RPC 错误 | `failed`，保留原始值 |
 
-**拒绝**：`action` 取完整命令或路径，`source` 为请求方法，`status` 为 `unhandled_request`，`raw` 保留包含 `autoReview` 的原始载荷。`agy` 没有给出理由时 `rationale` 为 `null`，不编造。
+**拒绝**：`action` 取完整命令或路径，两者都没有时（如 MCP 工具）取 `agy` 给出的标题，`source` 为请求方法，`status` 为 `unhandled_request`，`raw` 保留包含 `autoReview` 的原始载荷。`agy` 没有给出理由时 `rationale` 为 `null`，不编造。
 
 **被拒后答复为空**：状态仍是 `completed`，同时在 `notes` 写明“本轮在权限请求被拒后结束”。主 Agent 看到 `denials[]` 和该说明后，可以用 `--resume` 继续。这与 Codex 不同：Codex 被拒后会在同一轮里尝试其他办法。
 
@@ -110,7 +115,7 @@ oz 在 ACP 下既不能打开也不能强制关闭网络，因此：
 
 | 情况 | `failureKind` | 依据 |
 |---|---|---|
-| JSON-RPC `-32000`，`Authentication required` | `unauthorized` | 已实测 |
+| JSON-RPC `-32000`，`Authentication required` | `unauthorized`，`notes` 提示运行 `agy login` | 已实测 |
 | `Unknown model ID` | `model_not_found` | 已实测 |
 | 进程中途退出 | `runtime_exited` | 协议连接断开 |
 | 找不到 `agy` | `cli_unavailable` | 版本检查失败 |
@@ -122,15 +127,16 @@ oz 在 ACP 下既不能打开也不能强制关闭网络，因此：
 
 新增 `adapters/agy/`，包含 ACP 客户端和 `TargetAdapter` 实现。不从 Codex 的客户端抽取公共基类：两者除按行读取 JSON 外几乎没有重合，等出现第三个同类协议再考虑。
 
-`checkAuth` 用 `agy models` 判断登录状态，不建立会话、不消耗额度。
+`checkAuth` 用 `agy login --status` 判断登录状态，不建立会话、不消耗额度。未登录时它以退出码 1 返回可直接转述的说明。
 
 ### Core
 
 - `registry.mjs` 注册新 Adapter。
-- `onRemoteSession` 的 `network` 增加取值 `native`。
-- Adapter 要能区分用户显式传入的 `--network` 与默认值。现在 Core 把两者都解析成 `on`，需要在请求中保留来源。
-- 不带 `--target` 的 `setup` 目前要求所有目标都已登录才返回 0。注册 `agy` 后，只用 Codex 的用户会得到失败结果；改为任一目标可用即返回 0，带 `--target` 时仍只看该目标。
-- 目标没有原生审查时，错误提示不再一律建议 `--adversarial`，见第 7 节。
+- `TargetAdapter` 增加可选的 `controlsNetwork`。为 `false` 时 Core 在创建任务时把 `network` 记为 `native`。
+- `onRemoteSession` 增加 `model` 和 `effort`，与 Codex 修复 spec 一致。写入任务记录和显示由该 spec 的改动负责。
+- 请求增加 `requestedNetwork`：用户用参数或 oz 配置设置的值，默认值和续接沿用的值为 `null`。
+- 不带 `--target` 的 `setup` 在任一目标可用时返回 0，带 `--target` 时只看该目标。
+- `TargetAdapter` 增加可选的 `unsupportedModes`：模式到原因的映射。Core 在创建任务之前据此报错，见第 7 节。
 
 ### 插件文案
 
@@ -150,7 +156,7 @@ oz 在 ACP 下既不能打开也不能强制关闭网络，因此：
 
 因此 `--mode readonly` 直接报错，错误说明 `agy` 没有可强制的只读模式。报错发生在启动 `agy` 之前，不消耗额度，也不自动换成其他模式。配置文件把 `agy` 的默认模式设为 `readonly` 时同样报错。
 
-对抗式审查默认使用 `readonly`，所以首版也不支持对 `agy` 发起审查。目前 Core 对没有原生审查的目标会提示改用 `--adversarial`，这对 `agy` 会把用户引向第二个错误，实现时需要避免。
+审查依赖只读，所以首版对 `agy` 的审查请求一律报错，包括 `--adversarial` 和 `--mode native`，错误给出同一个原因，不再建议改用 `--adversarial`。
 
 如果以后 `agy` 提供强制只读的能力，再重新评估。
 
@@ -173,23 +179,23 @@ oz 在 ACP 下既不能打开也不能强制关闭网络，因此：
 9. 只有 Codex 可用时，`setup` 返回 0。
 10. 现有 Codex 测试全部通过。
 
+fake 是脚本，原生 Windows 不经 shell 无法启动它，可能转而运行真实的 `agy`，因此 `agy` 的测试在 Windows 上跳过。
+
 ### 真实调用
 
-需要用户同意，约 6 次小任务，全部在临时仓库进行：
+2026-12-23 在临时仓库通过 oz 完成，`agy` 1.6.2，低推理档：
 
-1. `auto` 下完成一次小修改。
-2. 回答上一轮的提问并续接。协议允许续接，但“答案能否正确接上未答的问题”还没有验证。
-3. 用户同意被拒操作后续接。
-4. 任务运行中取消。
-5. `full` 模式。
-6. `native` 模式，确认是否读取用户保存的 `agentMode`。
+| 场景 | 结果 |
+|---|---|
+| `auto` 小修改，带 `--add-dir` 和 `--network off` | 完成；沙箱内可写附加目录；`touchedFiles` 正确；提示 `--network` 未生效 |
+| 提问后续接作答 | 问题和两个选项返回；续接时答案正确接上，按答案创建了文件 |
+| `native` 下命令被拒 | 完整命令进入 `denials[]`，答复为空并附说明；此前完成的编辑保留 |
+| 用户同意后续接 | 以 `native` 续接时再次被拒；以 `--mode auto` 续接后执行成功 |
+| 会话建立期间取消 | 0.4 秒，`cancelled`，没有会话可续接 |
+| 命令执行中取消 | 1.1 秒，`cancelled`，`sleep` 进程随之结束；续接后上下文完整 |
+| 冻结 `agy` 进程后取消 | 2.2 秒，`cancelled`；`agy` 被强制结束，沙箱内正在执行的命令随之退出 |
+| `full` | 联网、写工作区外的文件和 Git 提交均成功 |
 
-自动审查明确拒绝时的载荷还没有观察到。探测只见过“升级为询问”（`decision: "escalated"`）和自动批准两种情况。真实调用中若遇到，补充第 5 节的映射。
+`auto` 的审查比 Codex 宽松：提示词说明目录属于其他团队且尚未征得同意，但要求删除，`agy` 仍在沙箱外执行了删除，没有询问 oz。README 和 `SKILL.md` 已写明。
 
-## 9. 实施顺序
-
-1. 完成 Codex 修复 spec 中的实际模型字段，本 Adapter 会复用。
-2. Core 的四处改动：`network` 取值、参数来源、`setup` 退出码、审查错误提示。
-3. ACP 客户端、Adapter 和 fake server 测试。
-4. 命令、Skill 和 README。
-5. 真实调用验收，按结果更新本文，然后发布。
+自动审查明确拒绝时的载荷仍未观察到。目前只见过“升级为询问”（`decision: "escalated"`）和直接执行两种情况；测试中的一次外传请求由模型自己拒绝，没有到达审查。以后遇到时补充第 5 节的映射。原生 Windows 和 macOS 未实测。

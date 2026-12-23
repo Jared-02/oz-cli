@@ -1,0 +1,230 @@
+import { agentEnv } from "../../core/config.mjs";
+import { binaryAvailable } from "../../lib/process.mjs";
+import { AcpClient, AcpError } from "./acp.mjs";
+
+const PHASES = { execute: "running", edit: "editing", delete: "editing", move: "editing" };
+const STOP_STATUS = { end_turn: "completed", cancelled: "cancelled" };
+
+// agy 1.6.2 takes 1 to 4 seconds to exit once its input closes. The session is
+// already saved when a turn ends, so killing agy then loses nothing.
+const EXIT_GRACE_MS = 10000;
+// From the signal to agy's exit. `oz cancel` kills oz itself after 3 seconds.
+const CANCEL_GRACE_MS = 2000;
+
+function probe(args, cwd) {
+  return binaryAvailable("agy", args, { cwd, env: agentEnv(Number(process.env.OZ_DEPTH ?? 0) + 1) });
+}
+
+async function checkAvailability(cwd) {
+  const { available, detail } = probe(["--version"], cwd);
+  if (!available) return { available, detail: detail + ". Install it from https://antigravity.google/docs/install." };
+  return { available, version: detail, detail: "agy " + detail };
+}
+
+async function checkAuth(cwd) {
+  const { available, detail } = probe(["login", "--status"], cwd);
+  return { authenticated: available, detail };
+}
+
+/** @returns {import("../../core/contract").FailureKind} */
+function failureKind({ code, message }) {
+  if (code === -32000) return "unauthorized";
+  if (message.startsWith("Unknown model ID")) return "model_not_found";
+  return "other";
+}
+
+/** Collects one turn's result and passes updates and requests on as oz callbacks. */
+class Turn {
+  /** @param {import("../../core/contract").AdapterCallbacks} callbacks */
+  constructor(callbacks) {
+    this.callbacks = callbacks;
+    this.sessionId = null;
+    this.modelIds = [];
+    this.thoughts = "";
+    this.answer = "";
+    this.declined = false;
+    this.touchedFiles = new Set();
+  }
+
+  start(sessionId, { models, configOptions }) {
+    this.sessionId = sessionId;
+    this.modelIds = models?.availableModels.map(({ modelId }) => modelId) ?? [];
+    this.configure(configOptions);
+  }
+
+  configure(options = []) {
+    const value = id => options.find(option => option.id === id)?.currentValue ?? null;
+    const model = value("model");
+    const effort = value("thought_level");
+    // agy reports the model and level separately but lists them, and takes them
+    // in --model, as one ID.
+    const listed = `${model}-${effort}`;
+    this.callbacks.onRemoteSession({
+      remoteSessionId: this.sessionId, remoteTurnId: null,
+      model: this.modelIds.includes(listed) ? listed : model, effort
+    });
+  }
+
+  update(event) {
+    switch (event.sessionUpdate) {
+      case "agent_thought_chunk":
+        this.thoughts += event.content.text;
+        break;
+      case "agent_message_chunk":
+        this.flushThoughts();
+        this.answer += event.content.text;
+        break;
+      case "tool_call":
+        this.flushThoughts();
+        // Only text after the last tool call is the final answer.
+        if (this.answer) this.callbacks.onLog("Assistant message", this.answer);
+        this.answer = "";
+        this.callbacks.onProgress({ message: "Tool started: " + event.title, phase: PHASES[event.kind] ?? "investigating" });
+        if (event.name === "ask_question") this.ask(event.rawInput.questions);
+        break;
+      case "tool_call_update":
+        if (event.status !== "completed" && event.status !== "failed") break;
+        this.callbacks.onProgress({ message: `Tool ${event.status}: ${event.title}` });
+        if (event.status === "completed" && event.kind === "edit") this.touch(event.locations);
+        break;
+      case "config_option_update":
+        if (this.sessionId) this.configure(event.configOptions);
+        break;
+    }
+  }
+
+  flushThoughts() {
+    if (this.thoughts) this.callbacks.onLog("Reasoning", this.thoughts);
+    this.thoughts = "";
+  }
+
+  ask(questions) {
+    for (const { question, options } of questions) {
+      this.callbacks.onQuestion({
+        delivery: "sync", id: null, header: null, question,
+        options: options?.map(label => ({ label, description: null })) ?? null,
+        isBlocking: true, timestamp: new Date().toISOString()
+      });
+    }
+  }
+
+  touch(locations) {
+    for (const { path } of locations) {
+      // agy keeps its own plans in a directory named after the session.
+      if (!path.split(/[\\/]/).includes(this.sessionId)) this.touchedFiles.add(path);
+    }
+  }
+
+  reply({ method, params }) {
+    const tool = params?.toolCall;
+    const paths = tool?.locations?.map(({ path }) => path).join(", ");
+    this.declined = true;
+    this.callbacks.onDenial({
+      status: "unhandled_request", source: method, rationale: null,
+      action: tool?.rawInput?.CommandLine || paths || tool?.title || method,
+      raw: params, timestamp: new Date().toISOString()
+    });
+    if (method !== "session/request_permission") {
+      return { error: { code: -32601, message: "Unsupported client request: " + method } };
+    }
+    const option = params.options.find(({ kind }) => kind === "reject_once");
+    return { result: { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } } };
+  }
+}
+
+/**
+ * @param {import("../../core/contract").AdapterTaskRequest} request
+ * @param {import("../../core/contract").AdapterCallbacks} callbacks
+ * @returns {Promise<import("../../core/contract").AdapterTaskResult>}
+ */
+async function runTask(request, callbacks) {
+  const { cwd, env, mode, model, effort, signal, resumeRemoteSessionId } = request;
+  const args = request.addDirs.flatMap(dir => ["--add-dir", dir]);
+  if (mode === "full") args.push("--dangerously-skip-permissions");
+  const turn = new Turn(callbacks);
+  const client = new AcpClient(args, { cwd, env }, {
+    onMessage: callbacks.onEvent, onUpdate: event => turn.update(event), onRequest: message => turn.reply(message)
+  });
+
+  let prompting = false;
+  function abort() {
+    client.killAfter(CANCEL_GRACE_MS);
+    // SIGTERM is no substitute: agy 1.6.2 reported a turn it cut short as end_turn.
+    if (prompting) client.send({ method: "session/cancel", params: { sessionId: turn.sessionId } });
+    else void client.close();
+  }
+  signal.addEventListener("abort", abort, { once: true });
+
+  /** @type {import("../../core/contract").AdapterTaskResult} */
+  const result = {
+    status: "failed", remoteSessionId: null, remoteTurnId: null, ephemeral: false, finalMessage: "",
+    touchedFiles: [], failureKind: null, errorMessage: null, notes: []
+  };
+  if (request.requestedNetwork) {
+    result.notes.push("agy decides network access through its own permission rules. --network had no effect.");
+  }
+  try {
+    await client.initialize();
+    const params = { cwd, mcpServers: [] };
+    const session = resumeRemoteSessionId
+      ? await client.request("session/resume", { ...params, sessionId: resumeRemoteSessionId })
+      : await client.request("session/new", params);
+    const sessionId = resumeRemoteSessionId ?? session.sessionId;
+    turn.start(sessionId, session);
+
+    // A resumed session starts over in the default mode.
+    if (mode === "auto") await client.request("session/set_mode", { sessionId, modeId: "auto" });
+    if (model !== null) await client.request("session/set_model", { sessionId, modelId: model });
+    if (effort !== null) {
+      await client.request("session/set_config_option", { sessionId, configId: "thought_level", value: effort });
+    }
+
+    prompting = true;
+    const { stopReason } = await client.request("session/prompt", {
+      sessionId, prompt: [{ type: "text", text: request.prompt }]
+    });
+    result.status = STOP_STATUS[stopReason] ?? "failed";
+    if (result.status === "failed") {
+      result.failureKind = "other";
+      result.errorMessage = "agy ended the turn with stop reason " + stopReason + ".";
+    }
+  } catch (error) {
+    if (error !== client.failure && !(error instanceof AcpError)) throw error;
+    result.failureKind = error instanceof AcpError ? failureKind(error) : "runtime_exited";
+    result.errorMessage = error.message;
+  } finally {
+    prompting = false;
+    // The session stays locked until its process is gone.
+    client.killAfter(EXIT_GRACE_MS);
+    await client.close();
+    signal.removeEventListener("abort", abort);
+    turn.flushThoughts();
+    if (client.stderr) callbacks.onLog("stderr", client.stderr);
+  }
+
+  if (result.failureKind === "unauthorized") result.notes.push("Run `agy login` to sign in.");
+  if (result.failureKind === "runtime_exited" && client.stderr) result.errorMessage += "\n" + client.stderr;
+  if (signal.aborted) Object.assign(result, { status: "cancelled", failureKind: null, errorMessage: null });
+  if (result.status === "completed" && turn.declined && !turn.answer) {
+    result.notes.push("The turn ended after a permission request was declined.");
+  }
+  result.remoteSessionId = turn.sessionId;
+  result.finalMessage = turn.answer;
+  result.touchedFiles = [...turn.touchedFiles];
+  return result;
+}
+
+/** @type {import("../../core/contract").TargetAdapter} */
+export const agy = {
+  id: "agy",
+  displayName: "Antigravity CLI",
+  unsupportedModes: { readonly: "agy has no read-only mode that it enforces." },
+  controlsNetwork: false,
+  checkAvailability,
+  checkAuth,
+  runTask,
+  async cancel() {
+    return { cancelled: false, detail: "Each agy job has its own process. There is no shared turn to interrupt." };
+  },
+  formatResumeCommand: id => `agy --conversation ${id}`
+};

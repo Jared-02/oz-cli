@@ -1,5 +1,5 @@
 ---
-description: Check CLI availability, login and inherited settings
+description: Check CLI availability, login and inherited Codex settings
 argument-hint: "[--target <name>] [--json]"
 disable-model-invocation: true
 allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" *)

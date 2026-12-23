@@ -4,13 +4,13 @@
     "name": "oz-cli"
   },
   "metadata": {
-    "description": "Delegate tasks to external coding agents and manage their sessions.",
+    "description": "Delegate tasks to Codex or Antigravity (agy, preview) and manage their sessions.",
     "version": "0.1.1"
   },
   "plugins": [
     {
       "name": "oz",
-      "description": "Delegate tasks to external coding agents and manage their sessions.",
+      "description": "Delegate tasks to Codex or Antigravity (agy, preview) and manage their sessions.",
       "version": "0.1.1",
       "source": "./plugins/oz"
     }

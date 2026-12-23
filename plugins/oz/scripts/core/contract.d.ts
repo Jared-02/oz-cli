@@ -78,6 +78,10 @@ export interface JobRecord {
 export interface TargetAdapter {
   readonly id: string;
   readonly displayName: string;
+  /** Modes the target cannot honor, with the reason shown to the user. Without readonly there are no reviews. */
+  readonly unsupportedModes?: Partial<Record<JobRecord["mode"], string>>;
+  /** False when oz cannot turn the target's network access on or off. Its jobs record network as native. */
+  readonly controlsNetwork?: boolean;
 
   checkAvailability(cwd: string): Promise<{ available: boolean; version?: string; detail: string }>;
   checkAuth(cwd: string): Promise<{
@@ -104,6 +108,8 @@ export interface AdapterTaskRequest {
   prompt: string;
   mode: "auto" | "readonly" | "native" | "full";
   network: "on" | "off" | "native";
+  /** The user's own setting, from a flag or oz configuration. Null when network is a default or inherited by a resume. */
+  requestedNetwork: "on" | "off" | null;
   addDirs: string[];
   model: string | null;
   effort: string | null;

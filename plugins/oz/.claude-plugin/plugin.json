@@ -1,5 +1,5 @@
 {
   "name": "oz",
   "version": "0.1.1",
-  "description": "Delegate tasks to external coding agents and manage their sessions."
+  "description": "Delegate tasks to Codex or Antigravity (agy, preview) and manage their sessions."
 }

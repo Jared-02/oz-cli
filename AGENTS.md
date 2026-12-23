@@ -1,6 +1,6 @@
 # oz-cli
 
-oz lets one coding agent hand work to another: today, Claude Code delegating to Codex; later, any direction between Claude Code, Codex and Antigravity (`agy`). The user decides when to delegate. oz carries the request across, keeps each external session addressable so it can be resumed precisely, and brings back a compact result.
+oz lets one coding agent hand work to another: today, Claude Code delegating to Codex or, in preview, to Antigravity (`agy`); later, any direction between the three. The user decides when to delegate. oz carries the request across, keeps each external session addressable so it can be resumed precisely, and brings back a compact result.
 
 ## Where the repository stands
 
@@ -30,7 +30,7 @@ Some of these run against the instincts of a careful engineer, which is why they
 
 The protocol's shapes come from the TypeScript types the Codex CLI generates. `npm run build` writes them to `plugins/oz/.generated/app-server-types/` (git-ignored) and type-checks against them. The PRD records behavior verified in live runs against `codex-cli 0.179.0`, including how questions arrive with `experimentalApi` off (§5.2.3) and how per-thread `OZ_DEPTH` merges with existing settings (§5.6). Leave unverified behavior visibly open until a live run settles it.
 
-Ask the user before running the real Codex CLI or app-server against a model. A live run spends their Codex quota, and a Codex agent with write access changes files in the directory it runs in. Generating types makes no model call, and the tests use the fake app-server in `tests/fake-codex-fixture.mjs`.
+Ask the user before running the real Codex CLI or app-server against a model. A live run spends their Codex quota, and a Codex agent with write access changes files in the directory it runs in. Generating types makes no model call, and the tests use the fake app-server in `tests/fake-codex-fixture.mjs`. The same goes for `agy`, whose fake is `tests/fake-agy-fixture.mjs`; `docs/specs/agy-adapter.md` records its verified behavior.
 
 ## Building and testing
 
