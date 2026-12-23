@@ -221,9 +221,17 @@ async function runTask(request, callbacks) {
   const turn = new Turn(callbacks);
   // Before agy acp, which would be left running if this process failed to start.
   const query = mode === "native" || model === null ? new SettingsQuery({ cwd, env }) : null;
-  const client = new AcpClient(args, { cwd, env }, {
-    onMessage: callbacks.onEvent, onUpdate: event => turn.update(event), onRequest: message => turn.reply(message)
-  });
+  let client;
+  try {
+    client = new AcpClient(args, { cwd, env }, {
+      onMessage: callbacks.onEvent, onUpdate: event => turn.update(event), onRequest: message => turn.reply(message)
+    });
+  } catch (error) {
+    // Too many --add-dir paths for one command line, for example.
+    query?.stop();
+    await query?.closed;
+    throw error;
+  }
 
   let prompting = false;
   function abort() {

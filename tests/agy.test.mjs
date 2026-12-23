@@ -308,7 +308,8 @@ for (const [name, scenario, method, resumable] of [
     assertGone(...sessions(), ...queries());
     await exited;
     const turn = method === "session/prompt";
-    assert.equal(methods().at(-1)[0], turn ? "session/cancel" : method);
+    if (turn) assert.deepEqual(methods().at(-1), ["session/cancel", { sessionId: job.remoteSessionId }]);
+    else assert.equal(methods().at(-1)[0], method);
     assert.equal(job.finalMessage, turn ? "Partial." : "");
     assert.equal(Boolean(job.resumeCommand), Boolean(resumable));
     assert.deepEqual(job.notes, []);
@@ -526,6 +527,14 @@ test("settings without the permission fields fail a native job before the prompt
     assert.equal(methods().at(-1)[0], "session/new");
     assert.equal(json(...task, "go").status, "completed");
   }
+});
+
+test("an agy acp that cannot start leaves no settings query running", async () => {
+  const { cwd, env } = fixture({ query: { delay: 9000 } });
+  // Node refuses a null byte on every platform, as Linux does a command line that is too long.
+  const request = { cwd, env, mode: "native", model: null, effort: null, addDirs: ["\0"], signal: new AbortController().signal };
+  await assert.rejects(agy.runTask(request, {}), { code: "ERR_INVALID_ARG_VALUE" });
+  assert.ok(!process.getActiveResourcesInfo().includes("ProcessWrap"));
 });
 
 test("a failed settings query is not taken for a lost connection", () => {
