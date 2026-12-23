@@ -35,9 +35,9 @@ agy support is a preview.
 - **Modes and reviews**: agy has no read-only mode that it enforces, so oz refuses `readonly` and reviews for it.
 - **Network**: commands in agy's sandbox reach only the domains the user's agy permission rules allow. In `auto`, agy can also run a command outside the sandbox. `--network` has no effect.
 - **Leaving the sandbox**: Codex's reviewer is conservative. In `auto`, agy has run commands outside the sandbox because the prompt asked for them, including a deletion outside the workspace that the prompt described as not yet agreed.
-- **Denials and questions**: Codex carries on within the turn. agy ends the turn, usually with no answer text after a denial.
-- **Approval in `native`**: agy asks oz for each permission its rules leave open, and oz declines it, on a resumed turn too. An approval can take effect under `--mode auto`, or through the user's own agy rules.
-- **Defaults**: `agy acp`, which oz runs, does not apply the model, effort and agent mode saved in agy's settings. `targets.agy` in the oz configuration can set the first two.
+- **Denials**: Codex carries on within the turn. agy ends it, so the output may stop before the conclusion.
+- **`native`**: follows the settings in effect for the user's agy, including its agent mode. oz declines whatever they leave to a confirmation, on a resumed turn too.
+- **Approval**: relaying the user's approval may not be enough. In `auto`, agy's reviewer can leave the decision to oz, which declines again, and each further resume spends quota on the same outcome. In `native`, a resumed turn meets the same rules. What remains is the user's to choose: `--mode full`, or an allow rule in their agy settings such as `command(curl)`.
 - **Background commands**: the job keeps running while a command that agy left in the background is alive. `oz cancel` stops both.
 - **Subagents**: files that agy's subagents edit are missing from the touched files.
 
@@ -70,15 +70,15 @@ Listings cover the current host session. Outside a host session they cover jobs 
 - **Mode** and **network** describe the run's permissions. A network of `native` means the target's own rules decide. **Model** and **effort** show what the target reported using. `(inherited)` marks a value the target chose, and `(requested X)` a request it did not follow. A bare `inherited` means the target reported no value. `--json` gives the request as `model` and `effort`, and the reported values as `effectiveModel` and `effectiveEffort`.
 - **Session** identifies the remote conversation and gives its native resume command. The job ID identifies just this invocation.
 - **Touched files** lists paths from applied file changes, with both paths of a rename. Edits through shell commands are missing.
-- **Approval denials** record actions, risk, authorization and reasons where available. **Pending questions** include the agent's questions and any options.
+- **Approval denials** record actions, risk, authorization and reasons where available. **Pending questions** include the agent's questions and any options. `multi-select` marks one that takes several.
 - **Notes** explain settings that had no effect or apply only in certain sandboxes.
 - **Log** points to progress and message details. `oz result <id> --verbose` includes that readable log and names the raw NDJSON event file.
 
 ### Denials and questions
 
-After a denial, the final answer or the denial itself identifies the blocker. You decide whether you can resolve it or need to ask the user. Relay only what the user actually approved with `oz run --target <name> --resume <job-id> "what was approved and why"`. The automatic reviewer judges again and cannot tell whether the approval came from the user. For agy in `native`, see the approval entry above.
+After a denial, the final answer or the denial itself identifies the blocker. You decide whether you can resolve it or need to ask the user. Relay only what the user actually approved with `oz run --target <name> --resume <job-id> "what was approved and why"`. The automatic reviewer judges again and cannot tell whether the approval came from the user. For agy, see the approval entry above.
 
-Answer a question by resuming the job with the answer as the new prompt. Codex keeps working after asking, so by the time you receive the question it may have acted on assumptions. agy stops and waits.
+Answer a question by resuming the job with the answer as the new prompt. The agent decides whether to wait or carry on after asking, so by the time you receive the question it may have acted on assumptions.
 
 ### Failure kinds
 
@@ -94,5 +94,5 @@ Answer a question by resuming the job with the answer as the new prompt. Codex k
 - `context_window` — the session exceeded the model's context window.
 - `policy_blocked` — a policy or inference hook blocked the turn.
 - `too_many_denials` — repeated denials ended the turn.
-- `connection` — a request or response stream failed.
+- `connection` — the target could not reach its service, or a request or response stream failed.
 - `other` — the error falls outside these categories, which for agy includes quota and rate limits. The error message carries the details.
