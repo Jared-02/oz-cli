@@ -7,8 +7,9 @@ import { writeExecutable } from "./helpers.mjs";
  *
  * Scenario fields: signedIn, errors ({ [method]: error }), silent (methods left
  * unanswered), deaf (ignores session/cancel and the end of its input), stopReason,
- * and turn, a list of steps:
- *   { text } { tool, status } { request, params } { raw } { exit, stderr } { hold }
+ * unlisted (sessions start without a model list, as they do offline), and turn, a
+ * list of steps:
+ *   { text, messageId } { tool, status } { request, params } { raw } { exit, stderr } { hold }
  *   { closeInput }, after which requests go unanswered
  * "$SESSION" in a step becomes the session ID. hold waits for session/cancel.
  */
@@ -41,10 +42,11 @@ function serve() {
   const levels = ["low", "medium", "high"];
   const modelIds = [...levels.map(value => "gemini-4-neon-" + value), "gemini-pro-orchestrator"];
   const configOptions = () => [
-    { id: "model", currentValue: model }, { id: "thought_level", currentValue: level }, { id: "mode", currentValue: mode }
+    ...(scenario.unlisted ? [] : [{ id: "model", currentValue: model }, { id: "thought_level", currentValue: level }]),
+    { id: "mode", currentValue: mode }
   ];
   const session = () => ({
-    models: { availableModels: modelIds.map(modelId => ({ modelId, name: modelId })), currentModelId: model + "-" + level },
+    models: scenario.unlisted ? undefined : { availableModels: modelIds.map(modelId => ({ modelId, name: modelId })), currentModelId: model + "-" + level },
     modes: { currentModeId: mode, availableModes: [] }, configOptions: configOptions()
   });
 
@@ -57,7 +59,7 @@ function serve() {
         fs.closeSync(0);
         inputOpen = false;
       }
-      if (step.text) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text }, messageId: "step-" + index });
+      if (step.text) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text }, messageId: step.messageId ?? "step-" + index });
       if (step.thought) update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: step.thought }, messageId: "step-" + index });
       if (step.tool) {
         const tool = { toolCallId: "call_" + index, ...step.tool };

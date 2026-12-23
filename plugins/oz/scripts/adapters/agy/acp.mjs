@@ -49,6 +49,8 @@ export class AcpClient {
   }
 
   receive(line) {
+    // The turn already misses a message. What follows would pass for a whole one.
+    if (this.failure) return;
     let message;
     try {
       message = JSON.parse(line);
@@ -56,6 +58,15 @@ export class AcpClient {
       this.fail(new Error("agy acp sent a line that is not JSON: " + line));
       return;
     }
+    try {
+      this.dispatch(message);
+    } catch (error) {
+      const type = message?.params?.update?.sessionUpdate ?? message?.method ?? "reply";
+      this.fail(new Error(`oz could not process a ${type} message from agy acp: ${error.message}`));
+    }
+  }
+
+  dispatch(message) {
     this.handlers.onMessage(message);
     if (message.method === "session/update") this.handlers.onUpdate(message.params.update);
     else if (message.method && message.id !== undefined) {

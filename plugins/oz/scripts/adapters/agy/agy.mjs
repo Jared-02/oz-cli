@@ -26,9 +26,14 @@ async function checkAuth(cwd) {
   return { authenticated: available, detail };
 }
 
-/** @returns {import("../../core/contract").FailureKind} */
-function failureKind({ code, message }) {
+/**
+ * @param {{ code?: number, message: string }} error
+ * @param {boolean} unlisted agy started the session without a model list, as it does offline.
+ * @returns {import("../../core/contract").FailureKind}
+ */
+function failureKind({ code, message }, unlisted) {
   if (code === -32000) return "unauthorized";
+  if (unlisted || message.includes("network issue")) return "connection";
   if (message.startsWith("Unknown model ID")) return "model_not_found";
   return "other";
 }
@@ -39,15 +44,22 @@ class Turn {
   constructor(callbacks) {
     this.callbacks = callbacks;
     this.sessionId = null;
+    this.unlisted = false;
     this.modelIds = [];
     this.thoughts = "";
     this.answer = "";
+    /** How much of the answer the log has. */
+    this.logged = 0;
+    this.messageIds = new Set();
+    /** The end of the answer, when it has the form agy gives an error that ended the turn. */
+    this.error = "";
     this.declined = false;
     this.touchedFiles = new Set();
   }
 
   start(sessionId, { models, configOptions }) {
     this.sessionId = sessionId;
+    this.unlisted = !models;
     this.modelIds = models?.availableModels.map(({ modelId }) => modelId) ?? [];
     this.configure(configOptions);
   }
@@ -72,17 +84,19 @@ class Turn {
         break;
       case "agent_message_chunk":
         this.flushThoughts();
-        this.answer += event.content.text;
+        this.addText(event.content.text, event.messageId);
         break;
       case "tool_call":
+        this.error = "";
         this.flushThoughts();
-        // Only text after the last tool call is the final answer.
-        if (this.answer) this.callbacks.onLog("Assistant message", this.answer);
-        this.answer = "";
+        // The result has the whole answer only once the turn is over.
+        if (this.answer.length > this.logged) this.callbacks.onLog("Assistant message", this.answer.slice(this.logged));
+        this.logged = this.answer.length;
         this.callbacks.onProgress({ message: "Tool started: " + event.title, phase: PHASES[event.kind] ?? "investigating" });
         if (event.name === "ask_question") this.ask(event.rawInput.questions);
         break;
       case "tool_call_update":
+        this.error = "";
         if (event.status !== "completed" && event.status !== "failed") break;
         this.callbacks.onProgress({ message: `Tool ${event.status}: ${event.title}` });
         if (event.status === "completed" && event.kind === "edit") this.touch(event.locations);
@@ -91,6 +105,17 @@ class Turn {
         if (this.sessionId) this.configure(event.configOptions);
         break;
     }
+  }
+
+  addText(text, messageId) {
+    this.answer += text;
+    // agy 1.6.2 has no structured signal for an error within a turn. It sends the
+    // error as one more message, whole in a single chunk, and reports end_turn.
+    // Its model's own text never had this form: later messages begin with two
+    // newlines, and none ended with one.
+    const whole = !this.messageIds.has(messageId);
+    this.messageIds.add(messageId);
+    this.error = whole && text.startsWith("\n⚠ ") && text.endsWith("\n") ? text : "";
   }
 
   flushThoughts() {
@@ -190,7 +215,7 @@ async function runTask(request, callbacks) {
     }
   } catch (error) {
     if (error !== client.failure && !(error instanceof AcpError)) throw error;
-    result.failureKind = error instanceof AcpError ? failureKind(error) : "runtime_exited";
+    result.failureKind = error instanceof AcpError ? failureKind(error, turn.unlisted) : "runtime_exited";
     result.errorMessage = error.message;
   } finally {
     prompting = false;
@@ -202,9 +227,21 @@ async function runTask(request, callbacks) {
     if (client.stderr) callbacks.onLog("stderr", client.stderr);
   }
 
+  if (signal.aborted) {
+    Object.assign(result, { status: "cancelled", failureKind: null, errorMessage: null });
+  } else if (result.status === "completed" && turn.error) {
+    const errorMessage = turn.error.trim();
+    Object.assign(result, {
+      status: "failed", errorMessage, failureKind: failureKind({ message: errorMessage }, turn.unlisted)
+    });
+    turn.answer = turn.answer.slice(0, -turn.error.length);
+  }
   if (result.failureKind === "unauthorized") result.notes.push("Run `agy login` to sign in.");
+  if (result.failureKind === "connection" && turn.unlisted) {
+    result.notes.push("agy returned no model list for this session, which happens when it cannot reach its service. " +
+      "The error may name another cause.");
+  }
   if (result.failureKind === "runtime_exited" && client.stderr) result.errorMessage += "\n" + client.stderr;
-  if (signal.aborted) Object.assign(result, { status: "cancelled", failureKind: null, errorMessage: null });
   if (result.status === "completed" && turn.declined && !turn.answer) {
     result.notes.push("The turn ended after a permission request was declined.");
   }

@@ -62,19 +62,23 @@ const permission = toolCall => ({
   }
 });
 
-test("an auto run keeps the final answer and edited files and logs the rest", () => {
+// One write, so that oz reads all of the updates at once.
+const updates = (...events) => ({ raw: events.map(update =>
+  JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "$SESSION", update } })).join("\n") });
+
+test("an auto run returns all of its text and the edited files and logs its progress", () => {
   const { cwd, json, methods, sessions } = fixture({ turn: [
     { thought: "Thinking it over." },
-    { text: "Looking around." },
+    { text: "The plan is ", messageId: "plan" }, { text: "simple.", messageId: "plan" },
     { tool: edit("/work/kept.txt") },
     { tool: edit("/work/failed.txt"), status: "failed" },
     { tool: edit("/home/user/.gemini/antigravity-cli/brain/$SESSION/implementation_plan.md") },
-    { text: "All " }, { text: "done.\n" }
+    { text: "\n\nAll ", messageId: "end" }, { text: "done.\n", messageId: "end" }
   ] });
   const job = json(...task, "do it");
   assert.equal(job.exitCode, 0);
   assert.equal(job.status, "completed");
-  assert.equal(job.finalMessage, "All done.\n");
+  assert.equal(job.finalMessage, "The plan is simple.\n\nAll done.\n");
   assert.deepEqual(job.touchedFiles, ["/work/kept.txt"]);
   assert.equal(job.network, "native");
   assert.deepEqual(job.notes, []);
@@ -86,7 +90,9 @@ test("an auto run keeps the final answer and edited files and logs the rest", ()
     ["session/prompt", { sessionId: job.remoteSessionId, prompt: [{ type: "text", text: "do it" }] }]
   ]);
   const log = fs.readFileSync(job.logFile, "utf8");
-  for (const text of ["Thinking it over.", "Looking around.", "Tool failed: File failed.txt"]) assert.ok(log.includes(text), text);
+  for (const text of ["Thinking it over.", "The plan is simple.", "Tool failed: File failed.txt"]) {
+    assert.equal(log.split(text).length, 2, text);
+  }
   assert.match(fs.readFileSync(job.logFile.replace(/\.log$/, ".events.ndjson"), "utf8"), /"stopReason":"end_turn"/);
 });
 
@@ -190,8 +196,8 @@ test("a declined command is recorded in full and explains an empty answer", () =
   assert.equal(denial.rationale, null);
   assert.deepEqual(denial.raw._meta, autoReview);
   assert.deepEqual(log().at(-1).result, { outcome: { outcome: "selected", optionId: "deny" } });
-  assert.equal(job.finalMessage, "");
-  assert.deepEqual(job.notes, ["The turn ended after a permission request was declined."]);
+  assert.equal(job.finalMessage, "I will create the file.");
+  assert.deepEqual(job.notes, []);
 });
 
 test("a declined edit names its path, an answer needs no note and unknown requests get an error", () => {
@@ -266,9 +272,101 @@ for (const [name, scenario, failureKind, pattern] of [
   });
 }
 
-test("a turn that agy reports as cancelled is cancelled", () => {
-  assert.equal(fixture({ stopReason: "cancelled" }).json(...task, "go").status, "cancelled");
+test("a turn that agy reports as cancelled is cancelled, whatever its text", () => {
+  for (const turn of [undefined, [{ text: networkError }]]) {
+    const job = fixture({ turn, stopReason: "cancelled" }).json(...task, "go");
+    assert.equal(job.status, "cancelled");
+    assert.equal(job.failureKind, null);
+  }
 });
+
+const networkError = "\n⚠ There was a network issue connecting to the server, please try again.\n";
+const executorError = "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n";
+const unlistedNote = /no model list/;
+
+test("an error that agy sends as text fails the job and leaves the answer before it", () => {
+  for (const [text, failureKind] of [[networkError, "connection"], ["\n⚠ Quota exceeded.\nTry later.\n", "other"]]) {
+    const { json } = fixture({ turn: [{ text: "Read it first." }, { tool: edit("/work/kept.txt") }, { text }] });
+    const job = json(...task, "go");
+    assert.equal(job.status, "failed");
+    assert.equal(job.exitCode, 1);
+    assert.equal(job.failureKind, failureKind);
+    assert.equal(job.errorMessage, text.trim());
+    assert.equal(job.finalMessage, "Read it first.");
+    assert.deepEqual(job.touchedFiles, ["/work/kept.txt"]);
+    assert.deepEqual(job.notes, []);
+    assert.ok(job.resumeCommand);
+  }
+});
+
+for (const [name, turn] of [
+  ["a warning sign within the text", [{ text: "Careful:\n⚠ this deletes data.\n" }]],
+  ["a streamed answer that opens with the sign", [
+    { text: "\n⚠ Disk space", messageId: "one" }, { text: "\n⚠ is low.\n", messageId: "one" }]],
+  ["no newline at the end", [{ text: "\n⚠ Disk space is low." }]],
+  ["a tool call after it", [{ text: networkError }, { tool: edit("/work/kept.txt") }]],
+  ["more text after it", [{ text: networkError }, { text: "\n\nIt works again." }]]
+]) {
+  test(`text is an answer, not an error, with ${name}`, () => {
+    const job = fixture({ turn }).json(...task, "go");
+    assert.equal(job.status, "completed");
+    assert.equal(job.finalMessage, turn.map(({ text }) => text ?? "").join(""));
+  });
+}
+
+for (const [name, scenario, args, errorMessage] of [
+  ["an error sent as text", { turn: [{ text: executorError }] }, ["--mode", "full"], executorError.trim()],
+  ["a refused model", { errors: { "session/set_model": { code: -32602, message: "Unknown model ID: gemini-4-neon-low" } } },
+    ["--mode", "full", "--model", "gemini-4-neon-low"], "Unknown model ID: gemini-4-neon-low"],
+  ["a refused mode", { errors: { "session/set_mode": { code: -32602, message: "Auto mode is not available" } } }, [],
+    "Auto mode is not available"]
+]) {
+  test(`${name} in a session without a model list is a connection failure with agy's own error`, () => {
+    const job = fixture({ ...scenario, unlisted: true }).json(...task, ...args, "go");
+    assert.equal(job.status, "failed");
+    assert.equal(job.failureKind, "connection");
+    assert.equal(job.errorMessage, errorMessage);
+    assert.match(job.notes.join(), unlistedNote);
+  });
+}
+
+test("a missing model list changes no other outcome", () => {
+  const run = scenario => fixture({ ...scenario, unlisted: true }).json(...task, "go");
+  const completed = run();
+  assert.equal(completed.status, "completed");
+  assert.deepEqual(completed.notes, []);
+  const exited = run({ turn: [{ exit: 3 }] });
+  assert.equal(exited.failureKind, "runtime_exited");
+  assert.deepEqual(exited.notes, []);
+  const signedOut = run({ errors: { "session/prompt": { code: -32000, message: "Authentication required" } } });
+  assert.equal(signedOut.failureKind, "unauthorized");
+  assert.deepEqual(signedOut.notes, ["Run `agy login` to sign in."]);
+});
+
+for (const [type, missing, event] of [
+  ["tool_call_update", "locations", { toolCallId: "call_x", kind: "edit", title: "File x", status: "completed" }],
+  ["tool_call", "questions", { toolCallId: "call_x", name: "ask_question", kind: "other", title: "Run ask_question", status: "in_progress" }]
+]) {
+  test(`a ${type} that oz cannot read fails the job at once and nothing after it counts`, () => {
+    const { json, methods, sessions } = fixture({ turn: [
+      { text: "Kept." }, { request: "fs/read_text_file", params: { path: "/etc/passwd" } }, { tool: edit("/work/kept.txt") },
+      updates({ sessionUpdate: type, ...event },
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Dropped." }, messageId: "late" },
+        { sessionUpdate: "tool_call_update", ...edit("/work/dropped.txt"), toolCallId: "call_y", status: "completed" }),
+      { hold: true }
+    ] });
+    const job = json(...task, "go");
+    assert.equal(job.status, "failed");
+    assert.equal(job.failureKind, "runtime_exited");
+    assert.match(job.errorMessage, new RegExp(`a ${type} message .*${missing}`));
+    assert.equal(job.finalMessage, "Kept.");
+    assert.equal(job.denials.length, 1);
+    assert.deepEqual(job.touchedFiles, ["/work/kept.txt"]);
+    assert.throws(() => process.kill(sessions()[0].pid, 0), { code: "ESRCH" });
+    assert.equal(json(...task, "--resume", job.jobId, "again").remoteSessionId, job.remoteSessionId);
+    assert.equal(methods().at(-1)[0], "session/prompt");
+  });
+}
 
 test("a failed write loses no output that agy sends before it exits", () => {
   const { json } = fixture({ turn: [
