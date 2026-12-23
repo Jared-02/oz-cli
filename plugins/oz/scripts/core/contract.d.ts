@@ -55,6 +55,9 @@ export interface JobRecord {
   addDirs: string[];
   model: string | null;
   effort: string | null;
+  /** What the target reported it ran with. Null when unknown. */
+  effectiveModel: string | null;
+  effectiveEffort: string | null;
   depth: number;
   title: string;
   summary: string;
@@ -130,7 +133,14 @@ export interface AdapterCallbacks {
   onProgress(event: { message: string; phase?: string | null }): void;
   onEvent(event: unknown): void;
   onLog(title: string, body: string): void;
-  onRemoteSession(ids: { remoteSessionId: string; remoteTurnId: string | null; network?: "on" | "off" }): void;
+  /** May be called again as facts arrive. An omitted optional field keeps its last value. */
+  onRemoteSession(session: {
+    remoteSessionId: string;
+    remoteTurnId: string | null;
+    network?: "on" | "off";
+    model?: string | null;
+    effort?: string | null;
+  }): void;
   onDenial(denial: ApprovalDenial): void;
   onQuestion(question: PendingQuestion): void;
 }

@@ -43,13 +43,13 @@
 
 - **Core 引擎（`oz` CLI）**：宿主无关、目标无关的任务调度、可靠的持久化状态、一对多会话映射、低上下文结果渲染、失败分类、委派深度熔断。
 - **Codex Target Adapter（基于 App Server）**：保留并重构现有 JSON-RPC App Server 与 Broker 架构，升级默认 `auto` 审批策略、网络访问控制、`auto_review` 拒绝事件捕获、`ServerRequest` 逐类兜底、外部 Agent 提问透传、失败分类（`codexErrorInfo`）、`native` 原生配置透传、任意 Model ID / Effort 透传、原生 `review` 与对抗式审查，以及 Claude 会话转交（`transfer`）。
-- **Claude Code Plugin 外壳（薄接入层）**：保留 `.claude-plugin` 插件框架，提供 `SessionStart` / `SessionEnd` 生命周期 Hook（多窗口会话自动隔离、`oz` 命令 `PATH` 注入、会话结束时停止本会话运行中任务）、`/oz:*` 斜杠命令集与通用显式委派 `SKILL.md`。
+- **Claude Code Plugin 外壳（薄接入层）**：保留 `.claude-plugin` 插件框架，提供 `SessionStart` / `SessionEnd` 生命周期 Hook（多窗口会话自动隔离、`oz` 命令 `PATH` 注入、用户真正结束会话时停止本会话运行中任务）、`/oz:*` 斜杠命令集与通用显式委派 `SKILL.md`。
 - **完整单测与契约测试**：覆盖权限映射、配置继承、一对多精确续接、续接沿用原权限、拒绝事件解析、`ServerRequest` 逐类兜底、外部 Agent 同步/异步提问、失败分类、并发写状态、会话互斥、Broker 双向断线收尾与深度熔断；测试运行前清理 `OZ_*` / `CLAUDE_*` / `CODEX_COMPANION_*` 环境变量，避免宿主环境泄漏（现有测试在装有该插件的 Claude Code 会话中即因此失败 4 例）。
 
 ### 3.2 预留扩展能力（架构就绪，不在首批实现）
 
 - **首版刻意预留**：首版只实现 Codex，但 Adapter 契约、`JobRecord`、状态存储与渲染层不得出现 Codex 专属字段或假设（如 `threadId` 一律泛化为 `remoteSessionId`），保证新增 Adapter 时无需改动 Core。
-- **新增 Target Adapter**：`adapters/agy.mjs`（基于 `agy -p --output-format stream-json --mode auto --no-server -r <id>`；`--no-server` 避免接入共享 `agy server` 后丢失委派深度环境变量，见 5.6）、`adapters/claude.mjs`（基于 `claude -p --output-format stream-json --resume <id>`），以及从用户目录动态加载外部 Adapter。
+- **新增 Target Adapter**：`agy` Adapter（基于其官方可编程接口，具体接入方式由独立 spec 确定，须保证委派深度能传入，见 5.6）、`adapters/claude.mjs`（基于 `claude -p --output-format stream-json --resume <id>`），以及从用户目录动态加载外部 Adapter。
 - **新增 Host 接入**：为 Codex CLI、Antigravity CLI（`agy`）提供薄 `SKILL.md` 接入层，实现 `CC ↔ Codex ↔ agy` 任意双向/网状唤起。
 
 ### 3.3 明确不做（Non-Goals）
@@ -84,7 +84,7 @@ flowchart TD
 
     subgraph AdapterLayer["3. Target Adapter 层（热插拔后端）"]
         CodexAdapter["Codex Adapter\n(App Server JSON-RPC + Idle-TTL Broker)"]
-        FutureAdapters["未来 Adapter\n(agy Headless CLI / claude -p / 自定义)"]
+        FutureAdapters["未来 Adapter\n(agy / claude / 自定义)"]
     end
 
     CC --> CLI
@@ -103,7 +103,7 @@ Claude Code Plugin 外壳严格保持“**极薄、零业务逻辑**”：
 | 职责 | 归属层 | 说明 |
 |---|---|---|
 | 注入 `OZ_HOST=claude`、`OZ_HOST_SESSION_ID`、`OZ_TRANSCRIPT_PATH`，并将 `${CLAUDE_PLUGIN_ROOT}/bin` 加入 `PATH` | CC Plugin (`SessionStart` Hook，经 `CLAUDE_ENV_FILE`) | 同一仓库多开 CC 窗口时自动会话隔离；Bash 中可直接调用 `oz`，宿主无关的 Skill 无需写死插件路径 |
-| 会话结束时终止当前会话仍在运行的任务并标记为 `cancelled` | CC Plugin (`SessionEnd` Hook) | **保留**任务记录与会话映射（供之后续接）；**不关闭**按工作区共享的 Broker（可能正服务同仓库其他 CC 窗口），Broker 由自身 Idle-TTL 回收 |
+| 用户真正结束会话时，终止当前会话仍在运行的任务并标记为 `cancelled`（触发条件由独立 spec 确定） | CC Plugin (`SessionEnd` Hook) | **保留**任务记录与会话映射（供之后续接）；**不关闭**按工作区共享的 Broker（可能正服务同仓库其他 CC 窗口），Broker 由自身 Idle-TTL 回收 |
 | 提供 `/oz:*` 斜杠命令补全与插件市场安装分发 | CC Plugin (`commands/` + `plugin.json`) | 所有命令直接调用 Core CLI，不含复杂路由逻辑 |
 | 显式触发规则 + 会话复用决策启发 + 运行事实说明 | 通用 `SKILL.md` | 写为宿主无关文案，未来可直接复用到 Codex / `agy`；只陈述事实（如前台时长上限、结果字段含义），不规定主 Agent 的呈现与决策方式 |
 | 所有任务执行、状态持久化、权限映射、协议适配 | Core CLI + Adapters | 不读取任何强绑定 `CLAUDE_*` 才能工作的逻辑（仅作为可选输入） |
@@ -129,12 +129,12 @@ Claude Code Plugin 外壳严格保持“**极薄、零业务逻辑**”：
 
 #### 5.2.1 权限模式定义与后端映射
 
-| 权限模式 (`--mode`) | 语义定位 | Codex App Server 映射（已基于 `codex-cli 0.179.0` 验证） | 未来 `agy` 映射参考 | 典型场景 |
+| 权限模式 (`--mode`) | 语义定位 | Codex App Server 映射（已基于 `codex-cli 0.179.0` 验证） | 未来 `agy` 映射方向（以独立 spec 为准） | 典型场景 |
 |---|---|---|---|---|
-| **`auto`（默认）** | 工作区读写 + 允许按需联网 + 原生 AI 自动审批提权 | `sandbox: "workspace-write"`<br>`approvalPolicy: "on-request"`<br>`approvalsReviewer: "auto_review"`<br>`turn/start.sandboxPolicy`: `{ type: "workspaceWrite", writableRoots: [], networkAccess: true, excludeTmpdirEnvVar: false, excludeSlashTmp: false }` | `--mode auto` | 日常开发、排障、跑测试、查远端文档/API |
-| **`readonly`** | 沙箱禁止修改工作区文件，默认允许查远端（可通过 `--network off` 关闭），越权走自动审批 | `sandbox: "read-only"`<br>`approvalPolicy: "on-request"`<br>`approvalsReviewer: "auto_review"`<br>`turn/start.sandboxPolicy`: `{ type: "readOnly", networkAccess: <true\|false> }` | `--mode plan` | 代码审查、只读调研、架构评估 |
-| **`native`** | 完全不覆盖权限字段，100% 遵循目标 CLI 本地原生配置 | `sandbox: null`<br>`approvalPolicy: null`<br>`approvalsReviewer: null`<br>`sandboxPolicy: null` | 不传 `--mode` / `--sandbox` | 已在 `.codex/config.toml` 深度定制策略的用户 |
-| **`full`**（必须显式指定） | 完全放开沙箱与确认（仅受控环境） | `sandbox: "danger-full-access"`<br>`approvalPolicy: "never"`<br>`sandboxPolicy: { type: "dangerFullAccess" }` | `--dangerously-skip-permissions` | 容器/沙箱内的特殊高权限任务 |
+| **`auto`（默认）** | 工作区读写 + 允许按需联网 + 原生 AI 自动审批提权 | `sandbox: "workspace-write"`<br>`approvalPolicy: "on-request"`<br>`approvalsReviewer: "auto_review"`<br>`turn/start.sandboxPolicy`: `{ type: "workspaceWrite", writableRoots: [], networkAccess: true, excludeTmpdirEnvVar: false, excludeSlashTmp: false }` | 原生自动审批模式 | 日常开发、排障、跑测试、查远端文档/API |
+| **`readonly`** | 沙箱禁止修改工作区文件，默认允许查远端（可通过 `--network off` 关闭），越权走自动审批 | `sandbox: "read-only"`<br>`approvalPolicy: "on-request"`<br>`approvalsReviewer: "auto_review"`<br>`turn/start.sandboxPolicy`: `{ type: "readOnly", networkAccess: <true\|false> }` | 仅在目标能强制只读时支持 | 代码审查、只读调研、架构评估 |
+| **`native`** | 完全不覆盖权限字段，100% 遵循目标 CLI 本地原生配置 | `sandbox: null`<br>`approvalPolicy: null`<br>`approvalsReviewer: null`<br>`sandboxPolicy: null` | 不覆盖权限设置 | 已在 `.codex/config.toml` 深度定制策略的用户 |
+| **`full`**（必须显式指定） | 完全放开沙箱与确认（仅受控环境） | `sandbox: "danger-full-access"`<br>`approvalPolicy: "never"`<br>`sandboxPolicy: { type: "dangerFullAccess" }` | 原生的完全放开选项 | 容器/沙箱内的特殊高权限任务 |
 
 > `readonly` 只设置沙箱，不向外部 Agent 注入额外的“只读”提示；越权请求由 auto reviewer 结合任务上下文判断是否放行（原则 2）。据实测，auto reviewer 相当保守：任务上下文表明只读时，写操作不会被放行。
 
@@ -298,7 +298,7 @@ Oz 不提供逐项放行命令，也不替任何一方裁决。auto reviewer 拒
 - 启动前若 `OZ_DEPTH >= OZ_MAX_DEPTH`，拒绝启动，返回非零退出码与 `failureKind: "depth_limit"`。
 - 注入方式需覆盖环境变量会丢失的场景：
   - 共享 Broker 的 App Server 进程环境在首次启动时即固定，且用户配置 `shell_environment_policy.inherit = "core"` 时会过滤 `OZ_*`；Codex 侧改为在 `thread/start` / `thread/resume` 时通过 `config["shell_environment_policy.set"]` 按线程注入（已实测，`codex-cli 0.179.0`：`thread/start` 与 `thread/resume` 的 `config["shell_environment_policy.set.OZ_DEPTH"]` 在共享 Broker 上按线程生效，且与配置层中已有的 `set` 条目合并而非覆盖）。
-  - `agy` 默认接入共享的 `agy server`，未来 Adapter 需使用 `--no-server`。
+  - 其他目标若使用共享服务进程，其 Adapter 需保证深度按任务传入。
 - **宿主身份不下传**：启动外部 Agent（含 Broker 及其 App Server）时，从其环境中移除 `OZ_HOST`、`OZ_HOST_SESSION_ID`、`OZ_TRANSCRIPT_PATH`，只注入 `OZ_DEPTH`。否则外部 Agent 内再调用 `oz` 时会沿用上层宿主的会话 ID，任务记到上层会话名下，出现在其 `sessions` / `status` 中并可能被 `--resume-last` 选中；Broker 的 App Server 环境在首次启动时固定，会把首个调用者的会话 ID 带给之后所有会话的外部 Agent。
 
 ### 5.7 状态存储可靠性
@@ -509,8 +509,8 @@ interface AdapterCallbacks {
   onProgress(event: { message: string; phase?: string | null }): void; // 写日志并更新 phase
   onLog(title: string, body: string): void;                            // 只写日志的完整内容块
   onEvent(event: unknown): void;                                       // 原始协议事件，逐行写入 <job>.events.ndjson
-  onRemoteSession(ids: { remoteSessionId: string; remoteTurnId: string | null; network?: "on" | "off" }): void;
-  // 一旦得知即回报，供会话锁、取消与续接使用；network 为目标侧实际生效的网络（如原生审查沿用线程沙箱），由 Core 写回记录
+  onRemoteSession(session: { remoteSessionId: string; remoteTurnId: string | null /* 及可选字段 */ }): void;
+  // 一旦得知即回报，供会话锁、取消与续接使用；可选字段回报目标侧实际生效的设置，由 Core 写回记录，具体字段以代码和相关 spec 为准
   onDenial(denial: ApprovalDenial): void;
   onQuestion(question: PendingQuestion): void;
 }
@@ -548,7 +548,7 @@ type AdapterReviewResult = AdapterTaskResult;
 | `scripts/lib/state.mjs`, `tracked-jobs.mjs`, `job-control.mjs`, `render.mjs` | **泛化重构** | 将 `threadId` 泛化为 `remoteSessionId` + `target` + `host` + `hostSessionId` + `denials[]` + `pendingQuestions[]` + `failureKind`；按 5.7 改为单任务文件原子写入、全局存储、按 `hostSessionId` 过滤 |
 | `scripts/lib/git.mjs`, `process.mjs`, `fs.mjs`, `workspace.mjs` | **直接复用** | 保留现有跨平台（Linux/macOS/WSL/Windows）与 Git Review 上下文收集能力 |
 | `scripts/lib/args.mjs` | **复用 + 增强** | 支持指定参数（如 `--add-dir`）重复出现时按数组累积；现有实现后值覆盖前值 |
-| `scripts/session-lifecycle-hook.mjs` & `hooks/hooks.json` | **精简保留** | `SessionStart` 注入 `OZ_HOST` / `OZ_HOST_SESSION_ID` / `OZ_TRANSCRIPT_PATH` 与 `PATH`；`SessionEnd` 仅终止本会话运行中任务并标记 `cancelled`，**不再删除任务记录**、**不再关闭共享 Broker**；**移除 `Stop` Hook** |
+| `scripts/session-lifecycle-hook.mjs` & `hooks/hooks.json` | **精简保留** | `SessionStart` 注入 `OZ_HOST` / `OZ_HOST_SESSION_ID` / `OZ_TRANSCRIPT_PATH` 与 `PATH`；`SessionEnd` 仅在用户真正结束会话时终止本会话运行中任务并标记 `cancelled`，**不再删除任务记录**、**不再关闭共享 Broker**；**移除 `Stop` Hook** |
 | `scripts/lib/claude-session-transfer.mjs` & `commands/transfer.md` | **保留** | 迁移为 `/oz:transfer` 与 Codex Adapter 的 `importHostSession`；`CODEX_COMPANION_TRANSCRIPT_PATH` 更名为 `OZ_TRANSCRIPT_PATH` |
 | `commands/*.md` | **重构为 `/oz:*`** | 精简为薄命令包装；**移除 `AskUserQuestion` 续接弹窗**、subagent 转发，以及“原样返回、不得评论”“只审不改”等呈现与行为约束 |
 | `agents/codex-rescue.md` | **移除** | 消除额外子 Agent 跳数与主动委派诱导 |
@@ -573,7 +573,7 @@ type AdapterReviewResult = AdapterTaskResult;
 | **委派深度超限** | `OZ_DEPTH >= OZ_MAX_DEPTH` | 阻止启动子进程，返回非零退出码与 `failureKind: "depth_limit"` |
 | **目标会话被占用** | `(target, remoteSessionId)` 会话锁已被存活进程持有 | 拒绝续接（两个进程不能同时驱动同一外部会话），提示可查看 `status` 或使用 `--fresh` |
 | **孤儿任务** | 记录为 `queued` / `running` 但 `pid` 已不存在 | 标记为 `failed`，`failureKind: "orphaned"` |
-| **未来 Headless CLI 静默拒绝（如 `agy` 退出码 0 但内部拒绝）** | Adapter 解析结构化事件流（`stream-json`）而非仅信进程退出码 | 将事件流中的拒绝/错误标记为 `denials[]` 或 `failed` 状态，避免假成功 |
+| **目标 CLI 静默拒绝（如退出码 0 但内部拒绝）** | Adapter 依据目标的结构化协议信息判断，而非仅信进程退出码 | 将其中的拒绝/错误标记为 `denials[]` 或 `failed` 状态，避免假成功 |
 
 ### 8.1 Codex 失败分类映射
 

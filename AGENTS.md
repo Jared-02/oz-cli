@@ -8,7 +8,9 @@ This repository began as a copy of `openai/codex-plugin-cc` (git remote `upstrea
 
 The PRD is long. Its principles (§2) and its scope and non-goals (§3) bear on every change; for the rest, read the sections your change touches. §9 lists the acceptance criteria that define when the rebuild is done. When a change implements part of it, say in your summary which criteria it covers and which tests show it.
 
-The PRD records decisions the user made, and other sessions build against it. When the code has to depart from it (a protocol detail behaves differently than written, two requirements collide), say so and propose the PRD change; edit the PRD once the user agrees, so it never silently stops describing the code.
+The PRD records the user's decisions about goals and behavior. It is meant to stay stable, because other sessions build against it. Concrete work goes in a spec under `docs/specs/`: fix batches, adapter plans, protocol findings, field mappings and acceptance details. When a spec covers your change, take those details from the spec.
+
+When the code has to depart from the PRD (a protocol detail behaves differently than written, two requirements collide), say so and record the actual behavior in the relevant spec. If the PRD statement itself is wrong, propose a more general wording instead of adding detail, and edit it once the user agrees, so the PRD neither contradicts the code nor grows with every change.
 
 ## Design principles that shape the code
 
@@ -52,4 +54,4 @@ Upstream is Apache-2.0. Keep `LICENSE` and `NOTICE`. When you modify a file that
 
 ## Conventions
 
-Code, comments and commit messages are in English; the PRD stays in Chinese.
+Code, comments and commit messages are in English; the PRD and the specs are in Chinese.

@@ -73,6 +73,10 @@ function fixture(behavior, { direct = false } = {}) {
   }
   return {
     cwd, env, cli, json,
+    order() {
+      const file = path.join(bin, "fake-codex-state.json.order");
+      return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : [];
+    },
     state: () => JSON.parse(fs.readFileSync(path.join(bin, "fake-codex-state.json"), "utf8"))
   };
 }
@@ -481,6 +485,19 @@ test("a worker spawn failure leaves a failed job with the original error", () =>
   assert.match(job.errorMessage, /ENOENT/);
 });
 
+for (const signal of ["SIGINT", "SIGHUP", "SIGTERM"]) {
+  test(`${signal} to a foreground run interrupts the remote turn and records cancelled`, { skip: process.platform === "win32" }, async () => {
+    const { cwd, env, state } = fixture("interruptible-slow-task");
+    const child = spawn(process.execPath, [SCRIPT, ...task, "wait"], { cwd, env });
+    const exited = new Promise(resolve => child.on("exit", resolve));
+    const job = await waitFor(() => listJobs().find(job => job.remoteTurnId));
+    child.kill(signal);
+    await exited;
+    assert.equal(readJob(job.id).status, "cancelled");
+    assert.equal(state().lastInterrupt.turnId, job.remoteTurnId);
+  });
+}
+
 test("cancel of a foreground non-leader interrupts its own turn and stays cancelled", async () => {
   const { cwd, env, json, state } = fixture("interruptible-slow-task");
   const child = spawn(process.execPath, [SCRIPT, ...task, "wait"], { cwd, env });
@@ -511,6 +528,43 @@ test("SessionStart quotes identity, transcript and PATH without exporting plugin
   assert.match(source, /OZ_TRANSCRIPT_PATH='path with spaces'/);
   assert.ok(source.includes(`export PATH='${PLUGIN_ROOT}/bin':"$PATH"`));
   assert.doesNotMatch(source, /CLAUDE_PLUGIN_DATA/);
+});
+
+test("repeated SessionStart keeps one oz block and every other line", () => {
+  const { cwd, env } = fixture();
+  const file = path.join(cwd, "env");
+  const start = session_id => assert.equal(run(process.execPath, [SESSION_HOOK, "SessionStart"], {
+    cwd, env: { ...env, CLAUDE_PLUGIN_ROOT: PLUGIN_ROOT, CLAUDE_ENV_FILE: file }, input: JSON.stringify({ session_id })
+  }).status, 0);
+  fs.writeFileSync(file, "export BEFORE=1");
+  start("one");
+  fs.appendFileSync(file, "export AFTER=2\n\n");
+  for (const id of ["two", "three", "four"]) start(id);
+  const source = fs.readFileSync(file, "utf8");
+  assert.equal(source.match(/OZ_HOST_SESSION_ID/g).length, 1);
+  assert.match(source, /OZ_HOST_SESSION_ID='four'/);
+  assert.ok(source.startsWith("export BEFORE=1\nexport AFTER=2\n\n# >>> oz >>>\n"));
+  if (process.platform !== "win32") {
+    assert.equal(run("bash", ["-c", '. "$0"; echo "$OZ_HOST:$OZ_HOST_SESSION_ID"', file]).stdout, "claude:four\n");
+  }
+});
+
+test("SessionEnd keeps jobs on clear and resume and cancels them for every other reason", async () => {
+  const { cwd, env, json } = fixture("interruptible-slow-task");
+  env.OZ_HOST_SESSION_ID = "owned";
+  const end = reason => assert.equal(run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
+    cwd, env, input: JSON.stringify({ session_id: "owned", reason })
+  }).status, 0);
+  for (const reason of ["prompt_input_exit", "other", undefined]) {
+    const { jobId } = json(...task, "--background", "hold");
+    await waitFor(() => readJob(jobId).remoteTurnId);
+    for (const kept of ["clear", "resume"]) {
+      end(kept);
+      assert.equal(readJob(jobId).status, "running", kept);
+    }
+    end(reason);
+    assert.equal(readJob(jobId).status, "cancelled", reason);
+  }
 });
 
 test("SessionEnd cancels only its jobs and preserves records, resume and the broker", async () => {
@@ -607,6 +661,70 @@ const direct = scenario => fixture(scenario, { direct: true });
 const depthKey = "shell_environment_policy.set.OZ_DEPTH";
 const rootsKey = "sandbox_workspace_write.writable_roots";
 const networkKey = "sandbox_workspace_write.network_access";
+
+test("titles and summaries never split a surrogate pair", () => {
+  const { json, state } = direct({ requests: [{
+    method: "item/commandExecution/requestApproval", params: { command: "x".repeat(159) + "🚀🚀" }
+  }] });
+  // Cutting UTF-16 units would split an emoji at 53 (name) and at 120 (title).
+  const job = json(...task, "xx" + "🚀".repeat(40) + "x" + "🚀".repeat(100));
+  assert.equal(state().threads[0].name, "oz: xx" + "🚀".repeat(40) + "x" + "🚀".repeat(10) + "...");
+  assert.equal(readJob(job.jobId).title, "xx" + "🚀".repeat(40) + "x" + "🚀".repeat(77));
+  assert.equal(job.denials[0].action, "item/commandExecution/requestApproval " + "x".repeat(159) + "🚀");
+});
+
+test("touched files list only applied changes and both sides of a rename", () => {
+  const change = (status, path, kind = { type: "add" }) => ({
+    method: "item/completed", params: { item: { type: "fileChange", id: path, status, changes: [{ path, kind, diff: "" }] } }
+  });
+  const { json } = direct({ events: [
+    change("completed", "done.txt"), change("failed", "failed.txt"), change("declined", "declined.txt"),
+    change("completed", "old.txt", { type: "update", move_path: "new.txt" }),
+    change("completed", "edited.txt", { type: "update", move_path: null })
+  ] });
+  assert.deepEqual(json(...task, "edit").touchedFiles, ["done.txt", "old.txt", "new.txt", "edited.txt"]);
+});
+
+const userConfig = { model: "config-model", model_reasoning_effort: "medium" };
+const settingsLine = job => readJob(job.jobId).output.rendered.match(/Model: .*/)[0];
+
+test("results show the effective model and effort next to what was requested", () => {
+  const { json, state } = direct({ config: userConfig });
+  const inherited = json(...task, "one");
+  assert.equal(settingsLine(inherited), "Model: config-model (inherited) | Effort: medium (inherited)");
+  assert.equal(inherited.model, null);
+  assert.equal(inherited.effectiveModel, "config-model");
+  assert.equal(inherited.effort, null);
+  assert.equal(inherited.effectiveEffort, "medium");
+  json(...task, "--resume", inherited.jobId, "two");
+  assert.equal(state().lastThreadResume.model, null);
+  assert.equal(state().lastTurnStart.model, null);
+  assert.equal(state().lastTurnStart.effort, null);
+  const explicit = json(...task, "--model", "picked", "--effort", "high", "three");
+  assert.equal(settingsLine(explicit), "Model: picked | Effort: high");
+  assert.equal(settingsLine(direct().json(...task, "four")), "Model: gpt-5.4 (inherited) | Effort: inherited");
+});
+
+test("a reroute of the main thread changes the effective model only", () => {
+  const reroute = (threadId, toModel) => ({ method: "model/rerouted", params: {
+    ...(threadId && { threadId }), fromModel: "picked", toModel, reason: "highRiskCyberActivity"
+  } });
+  const child = { method: "thread/started", params: { thread: { id: "thr_child", parentThreadId: "thr_1" } } };
+  const { json } = direct({ events: [child, reroute(null, "fallback"), reroute("thr_child", "unrelated")] });
+  const job = json(...task, "--model", "picked", "--effort", "high", "go");
+  assert.equal(settingsLine(job), "Model: fallback (requested picked) | Effort: high");
+  assert.equal(job.model, "picked");
+  assert.equal(job.effectiveModel, "fallback");
+});
+
+test("native review reports review_model when configured and the thread model otherwise", () => {
+  for (const [config, model] of [[userConfig, "picked"], [{ ...userConfig, review_model: "reviewer" }, "reviewer (requested picked)"]]) {
+    const { json, cwd } = direct({ config });
+    initGitRepo(cwd);
+    const job = json(...review, "--scope", "working-tree", "--model", "picked", "--effort", "high");
+    assert.equal(settingsLine(job), `Model: ${model} | Effort: high`);
+  }
+});
 
 test("default auto requests workspace write, automatic review, network and native model defaults", () => {
   const { json, state } = direct();
@@ -863,7 +981,7 @@ for (const [transport, connect] of [["direct", direct], ["broker", fixture]]) {
       { method: "item/started", params: { item } },
       { method: "item/completed", params: { item } },
       { method: "item/completed", waitForFile: "continue", params: {
-        item: { type: "fileChange", id: "edit", status: "completed", changes: [{ path: "later.txt" }] }
+        item: { type: "fileChange", id: "edit", status: "completed", changes: [{ path: "later.txt", kind: { type: "add" } }] }
       } }
     ];
     const { json, cli, cwd, state } = connect({ events });
@@ -1180,6 +1298,139 @@ test("broker disconnect interrupts parent and subagent turns, declines pending r
   assert.doesNotMatch(JSON.stringify(messages), /stale message/);
   assert.ok(!messages.some(message => message.params.turn?.id === turn.id));
   assert.equal(f.state().appServerStarts, 1);
+});
+
+test("broker unsubscribes a thread once after completion, cancellation and a killed client", async () => {
+  const { cwd, env, json, state } = fixture("interruptible-slow-task");
+  const unsubscribed = count => waitFor(() => state().unsubscribes?.length === count);
+  const cancelled = json(...task, "--background", "one");
+  await waitFor(() => readJob(cancelled.jobId).remoteTurnId);
+  json("cancel", cancelled.jobId);
+  await unsubscribed(1);
+  const child = spawn(process.execPath, [SCRIPT, ...task, "two"], { cwd, env });
+  const killed = await waitFor(() => listJobs().find(job => job.status === "running" && job.remoteTurnId));
+  // Another client that comes and goes leaves the running turn alone.
+  json("setup");
+  assert.equal(state().unsubscribes.length, 1);
+  assert.equal(readJob(killed.id).status, "running");
+  child.kill("SIGKILL");
+  await unsubscribed(2);
+  assert.equal(state().lastInterrupt.turnId, killed.remoteTurnId);
+  installFakeCodex(env.PATH.split(path.delimiter)[0]);
+  const starts = state().appServerStarts;
+  const resumed = json(...task, "--resume", cancelled.jobId, "--background", "three");
+  await waitFor(() => readJob(resumed.jobId).remoteTurnId);
+  json("cancel", resumed.jobId);
+  await unsubscribed(3);
+  assert.equal(state().appServerStarts, starts);
+  const id = readJob(cancelled.jobId).remoteSessionId;
+  assert.deepEqual(state().unsubscribes, [id, killed.remoteSessionId, id]);
+});
+
+test("broker unsubscribes the main thread after a completed task, even if a subagent messaged it", async () => {
+  const item = { type: "collabAgentToolCall", tool: "sendMessage", receiverThreadIds: ["thr_1"] };
+  const { json, state } = fixture({ events: [{ method: "item/started", params: { item } }] });
+  const job = json(...task, "one");
+  await waitFor(() => state().unsubscribes);
+  assert.equal(json(...task, "--resume", job.jobId, "two").status, "completed");
+  await waitFor(() => state().unsubscribes.length === 2);
+  assert.deepEqual(state().unsubscribes, ["thr_1", "thr_1"]);
+  assert.equal(state().appServerStarts, 1);
+});
+
+test("a resume between the end of an abandoned turn and the interrupt reply waits for the unsubscribe", async () => {
+  const requests = [{ method: "item/fileChange/requestApproval", params: {} }];
+  const f = fixture({ requests, interruptDelay: 400 });
+  const first = await brokerClient(f);
+  first.serverRequestHandler = () => {};
+  const { thread } = await first.request("thread/start", {});
+  await startTurn(first, thread.id);
+  const second = await brokerClient(f);
+  await waitFor(() => f.state().serverRequests);
+  first.socket.destroy();
+  // Declining the pending request completes the turn at once.
+  await waitFor(() => f.state().replies.length && f.state().interrupts);
+  await sleep(50);
+  await second.request("thread/resume", { threadId: thread.id });
+  assert.deepEqual(f.order(), ["interrupted " + thread.id, "unsubscribed " + thread.id, "resume " + thread.id]);
+});
+
+test("a client that leaves an unanswered request does not keep the broker alive", async () => {
+  const f = fixture();
+  f.env.OZ_BROKER_IDLE_MS = "250";
+  const client = await brokerClient(f);
+  const { pid } = loadBrokerSession(f.cwd);
+  client.request("thread/start", { model: "\ud800" }).catch(() => {});
+  await waitFor(() => f.order().includes("ignored thread/start"));
+  client.socket.destroy();
+  await waitFor(() => !isAlive(pid));
+});
+
+test("a resume waits for the unsubscribe of the same thread", async () => {
+  const f = fixture({ unsubscribeDelay: 300 });
+  const first = await brokerClient(f);
+  const { thread } = await first.request("thread/start", {});
+  await first.close();
+  const second = await brokerClient(f);
+  await waitFor(() => f.state().unsubscribes);
+  await second.request("thread/resume", { threadId: thread.id });
+  assert.deepEqual(f.order(), ["unsubscribed " + thread.id, "resume " + thread.id]);
+  assert.equal(f.state().appServerStarts, 1);
+});
+
+test("a client that dies before its start reply still releases the thread or turn", async () => {
+  const requests = [{ method: "item/fileChange/requestApproval", params: {} }];
+  const f = fixture({ startDelay: 200, requests });
+  const first = await brokerClient(f);
+  const { thread } = await first.request("thread/start", {});
+  startTurn(first, thread.id).catch(() => {});
+  await waitFor(() => f.state().lastTurnStart);
+  first.socket.destroy();
+  await waitFor(() => f.state().unsubscribes);
+  assert.equal(f.state().interrupts.length, 1);
+  assert.deepEqual(f.state().replies.map(reply => reply.result), [{ decision: "decline" }]);
+  const second = await brokerClient(f);
+  second.request("thread/start", {}).catch(() => {});
+  await waitFor(() => f.state().threads.length === 2);
+  second.socket.destroy();
+  await waitFor(() => f.state().unsubscribes.length === 2);
+  assert.deepEqual(f.state().unsubscribes, ["thr_1", "thr_2"]);
+});
+
+test("after a Codex upgrade new work connects directly and the old broker finishes, then idles out", async () => {
+  const { cwd, env, json, state } = fixture("interruptible-slow-task");
+  env.OZ_BROKER_IDLE_MS = "300";
+  const old = json(...task, "--background", "one");
+  await waitFor(() => readJob(old.jobId).remoteTurnId);
+  const broker = loadBrokerSession(cwd);
+  assert.equal(broker.codexVersion, "codex-cli test");
+  env.FAKE_CODEX_VERSION = "next";
+  assert.equal(json("setup")[0].auth.authenticated, true);
+  assert.equal(state().appServerStarts, 2);
+  const next = json(...task, "--background", "two");
+  await waitFor(() => readJob(next.jobId).remoteTurnId);
+  assert.equal(state().appServerStarts, 3);
+  assert.equal(readJob(old.jobId).status, "running");
+  assert.equal(json("status", old.jobId, "--wait", "--timeout-ms", "8000").status, "completed");
+  assert.equal(json("status", next.jobId, "--wait", "--timeout-ms", "8000").status, "completed");
+  await waitFor(() => !isAlive(broker.pid));
+  assert.equal(loadBrokerSession(cwd), null);
+});
+
+test("an idle broker from another Codex version is bypassed and still idles out under steady use", async () => {
+  const { cwd, env, json, state } = fixture();
+  env.OZ_BROKER_IDLE_MS = "1000";
+  json(...task, "one");
+  const { pid } = loadBrokerSession(cwd);
+  env.FAKE_CODEX_VERSION = "next";
+  assert.equal(json(...task, "two").status, "completed");
+  assert.equal(state().appServerStarts, 2);
+  await waitFor(() => {
+    json("setup");
+    return !isAlive(pid);
+  });
+  json(...task, "three");
+  assert.equal(loadBrokerSession(cwd).codexVersion, "codex-cli next");
 });
 
 test("a broker that exits before listening leaves no session directory", async () => {

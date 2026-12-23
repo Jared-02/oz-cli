@@ -54,7 +54,7 @@ Plain language works too. “Have Codex fix the login bug using gpt-5.4 with hig
 - The CLI starts a new session with `--fresh` or when no resume flag is given. `/oz:codex --resume job-3a82f6c1 Add a regression test` keeps that session's context, working directory and settings. `--resume` also accepts a session UUID. `--resume-last` selects the latest resumable session in scope.
 - Reviews default to `readonly` and use the working tree if it has changes, otherwise the branch diff. `--scope working-tree` or `--scope branch` selects one explicitly. Native reviews are temporary. `/oz:review --adversarial` runs a resumable critique.
 - `--cwd <path>` selects a directory or worktree. Tasks accept `--prompt-file <path>` for long prompts. `--background` returns a job ID immediately. All commands accept `--json`.
-- Listings cover the current Claude Code session. On `sessions` and `status`, `--all` removes that filter and `--limit` changes the default of 10 jobs. Ending a Claude Code session cancels its active jobs and keeps their records.
+- Listings cover the current Claude Code session. On `sessions` and `status`, `--all` removes that filter and `--limit` changes the default of 10 jobs. Exiting Claude Code cancels the session's active jobs and keeps their records. `/clear` and `/resume` leave them running.
 
 ## Permissions
 

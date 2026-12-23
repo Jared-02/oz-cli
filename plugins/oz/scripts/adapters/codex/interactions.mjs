@@ -1,10 +1,12 @@
+import { truncate } from "../../lib/text.mjs";
+
 const declined = "Automatic approval may be disabled for this account or configuration, or an interactive confirmation was requested. The request was declined according to the protocol.";
 const deferred = "The delegating agent cannot answer synchronously. The question has been passed on and will be answered after this turn.";
 
 function summary(value) {
   if (value == null) return null;
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return text.replace(/\s+/g, " ").trim().slice(0, 160) || null;
+  return truncate(text.replace(/\s+/g, " ").trim(), 160) || null;
 }
 
 function actionSummary(action) {

@@ -14,7 +14,7 @@ import process from "node:process";
 import readline from "node:readline";
 import { serverReply } from "./interactions.mjs";
 import { parseBrokerEndpoint } from "../../lib/broker-endpoint.mjs";
-import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
+import { ensureBrokerSession } from "./broker-lifecycle.mjs";
 import { spawnCommand, terminateProcessTree } from "../../lib/process.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../../../.claude-plugin/plugin.json", import.meta.url);
@@ -337,11 +337,8 @@ export class CodexAppServerClient {
     let brokerEndpoint = null;
     if (!options.disableBroker) {
       brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
-      if (!brokerEndpoint && options.reuseExistingBroker) {
-        brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
-      }
-      if (!brokerEndpoint && !options.reuseExistingBroker) {
-        const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
+      if (!brokerEndpoint) {
+        const brokerSession = await ensureBrokerSession(cwd, { env: options.env, start: !options.reuseExistingBroker });
         brokerEndpoint = brokerSession?.endpoint ?? null;
       }
     }

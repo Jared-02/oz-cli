@@ -40,6 +40,8 @@ A resume keeps the session's last working directory, mode, network, added direct
 
 In Claude Code, a foreground Bash call ends after 10 minutes. If the process dies before recording completion, the job reads as `failed` with `orphaned`. Running the same command with Bash's `run_in_background: true` reports back when it exits. For hosts without background tasks, `--background` detaches an oz worker and returns a job ID immediately.
 
+Exiting Claude Code cancels the session's active jobs. `/clear` and `/resume` leave them running. After `/clear`, Claude Code's background Bash keeps going and still reports back, but the host session ID is new, so default listings omit the earlier jobs. `oz status <id>` and `--all` still reach them.
+
 - `oz sessions` lists recent jobs, one per line, with IDs and summaries.
 - `oz status [id]` shows progress. `oz status <id> --wait` waits for completion up to `--timeout-ms` (default 240000).
 - `oz result [id]` reads a result, defaulting to the latest finished job.
@@ -50,9 +52,9 @@ Listings cover the current host session. Outside a host session they cover jobs 
 ## Reading a result
 
 - **Status** shows whether the job is queued, running, completed, failed or cancelled. **Output** contains the agent's final answer.
-- **Mode**, **network**, **model** and **effort** describe the run. `inherited` means Codex uses its own configuration.
+- **Mode** and **network** describe the run's permissions. **Model** and **effort** show what Codex reported using. `(inherited)` marks a value from Codex's own configuration, and `(requested X)` a request that Codex replaced. A bare `inherited` means Codex reported no value. `--json` gives the request as `model` and `effort`, and the reported values as `effectiveModel` and `effectiveEffort`.
 - **Session** identifies the remote conversation and gives its native resume command. The job ID identifies just this invocation.
-- **Touched files** lists paths from file-change events. Edits through shell commands are missing.
+- **Touched files** lists paths from applied file changes, with both paths of a rename. Edits through shell commands are missing.
 - **Approval denials** record actions, risk, authorization and reasons where available. **Pending questions** include the agent's questions and any options.
 - **Notes** explain settings that had no effect or apply only in certain sandboxes.
 - **Log** points to progress and message details. `oz result <id> --verbose` includes that readable log and names the raw NDJSON event file.
