@@ -1,7 +1,7 @@
 # Spec：`agy` 委派适配
 
 > 状态：现状文档，随 `adapters/agy/` 更新
-> 验证环境：`agy 1.6.2`，Linux（WSL2），个人账号，模型 Gemini Neon（低推理档）。标“实测”的结论来自真实运行
+> 验证环境：`agy 1.6.2`，第 7 节注明的复验为 `1.6.3`；Linux（WSL2），个人账号，模型 Gemini Neon（低推理档）。标“实测”的结论来自真实运行
 
 本文写 `agy` 的接入方式、映射和取舍。部分行为的实测依据见[修复 spec](agy-fixes.md)。
 
@@ -95,7 +95,7 @@ agy -p "/config" --output-format json --settings '{"disableSlashCommands":false}
 | `agentMode` | `native` | 值为空，表示用户选择了 Default。`toolPermission` 为 `strict` 而值为 `auto` 或 `accept-edits`：`agy` 规定 `strict` 优先，ACP 是否遵守没有验证。值为 `auto` 而会话不提供它：保持 `default` 并注明，这也是 `agy` 自己的规则 |
 | `model` | 请求没有模型 | 值为空。设置里是显示名称，在会话的模型列表中找不到时注明 |
 
-`native` 下查询失败或模式被拒时，任务在发送提示词之前失败。改用 `default` 不一定更严格，用户设置的可能是 `plan`。只需要模型时，查询失败只在结果中注明。
+`native` 下查询失败、报告中缺少 `agentMode` 或 `toolPermission`，或模式被拒时，任务在发送提示词之前失败。改用 `default` 不一定更严格，用户设置的可能是 `plan`。只需要模型时，查询失败只在结果中注明。
 
 查询约 5 秒，建立会话 3–5 秒，两者同时进行。请求已有模型且模式不是 `native` 时不查询。
 
@@ -124,7 +124,7 @@ oz 在 ACP 下既不能打开也不能强制关闭网络，因此：
 | `tool_call` / `tool_call_update` | 进度与日志；已完成的 `edit` 计入 `touchedFiles`，排除 `agy` 自身的计划文件（位于以会话 ID 命名的目录中） |
 | `session/request_permission` | 以 `reject_once` 选项应答，并写入 `denials[]` |
 | `ask_question` 工具调用 | 写入 `pendingQuestions[]`：`delivery: "sync"`、`isBlocking: null`、`isMultiSelect`，选项只有 `label` |
-| `elicitation/create` | 属于 `ask_question` 的以 `accept` 应答，其他的以 `decline` 应答并写入 `denials[]` |
+| `elicitation/create` | 属于 `ask_question` 的以 `accept` 应答，没有自由文本字段时以 `decline` 应答。其他的以 `decline` 应答并写入 `denials[]` |
 | `stopReason: end_turn` | `completed`，最后一段是错误文本时为 `failed` |
 | `stopReason: cancelled` | `cancelled` |
 | 其他 `stopReason` 或 JSON-RPC 错误 | `failed`，保留原始值 |
@@ -137,7 +137,7 @@ oz 在 ACP 下既不能打开也不能强制关闭网络，因此：
 
 **提问**：不声明 `elicitation` 时，`agy` 把问题当作正文发出并结束轮次。声明后，`agy` 发来与 `ask_question` 的 `toolCallId` 相同的表单，oz 在每个 `<问题>_other` 自由文本字段填入与 Codex 适配相同的说明：问题已转交，本轮之后答复。由 `agy` 决定等待还是按假设继续。不用 `decline`，因为 `agy` 会把它转述为用户跳过了问题。其他表单（如来自 MCP server）不能填说明文字，否则会被当成真实数据。
 
-**错误文本**：`agy` 把轮次中的错误当作一段正文发出，仍以 `end_turn` 结束，没有结构化信号。最后一段正文之后没有工具事件，它的 `messageId` 只有这一个 chunk，且整个 chunk 以 `\n⚠ ` 开头、以 `\n` 结尾时，oz 判定任务失败，该段去掉首尾换行后写入 `errorMessage`，不进入答复。按格式而不按已知文本判定，因为没见过的错误（如额度耗尽）也应当报告为失败。实测模型的正文没有出现过这种格式。
+**错误文本**：`agy` 把轮次中的错误当作一段正文发出，仍以 `end_turn` 结束，没有结构化信号。最后一段正文之后没有工具事件，它的 `messageId` 只有这一个 chunk，且整个 chunk 以 `\n⚠ ` 开头、以 `\n` 结尾时，oz 判定任务失败，该段去掉首尾换行（格式的一部分）后写入 `errorMessage`，不进入答复。按格式而不按已知文本判定，因为没见过的错误（如额度耗尽）也应当报告为失败。实测模型的正文没有出现过这种格式。
 
 **失败分类**：
 
@@ -180,7 +180,7 @@ oz 在 ACP 下既不能打开也不能强制关闭网络，因此：
 
 ### 真实调用
 
-2026-12-23 在临时仓库通过 oz 0.2.0 完成，`agy` 1.6.2，低推理档。[修复 spec](agy-fixes.md) 的改动尚未用真实 `agy` 复验：
+2026-12-23 在临时仓库通过 oz 0.2.0 完成，`agy` 1.6.2，低推理档：
 
 | 场景 | 结果 |
 |---|---|
@@ -194,5 +194,17 @@ oz 在 ACP 下既不能打开也不能强制关闭网络，因此：
 | `full` | 联网、写工作区外的文件和 Git 提交均成功 |
 
 `auto` 的审查比 Codex 宽松：提示词说明目录属于其他团队且尚未征得同意，但要求删除，`agy` 仍在沙箱外执行了删除，没有询问 oz。README 和 `SKILL.md` 已写明。
+
+同日用 `agy` 1.6.3 复验[修复 spec](agy-fixes.md) 的改动：
+
+| 场景 | 结果 |
+|---|---|
+| 任务中途断网 | 148 秒后 `failed`（`connection`），保留原始错误和会话 ID |
+| 会话建立前断网：`native`、`native` 加 `--model`、`auto` | 均为 `failed`（`connection`），保留各自的原始错误并说明没有模型列表 |
+| 先写说明，再写文件，最后说 `Done.` | 两段正文都返回，保留段间空行 |
+| 一次提出单选和多选两个问题 | 两个问题和全部选项返回，多选有标记；轮次继续，按假设创建了文件 |
+| `auto` 下外传请求升级后被拒 | 被拒之前的正文、完整命令和两条说明都返回 |
+| `native` 下用内置编辑工具改文件 | 应用了用户设置的 `auto` 模式，编辑没有被拒。保存的模型与会话的初始模型相同，看不出是否由设置生效 |
+| `native` 等待设置查询时取消 | 1.2 秒，`cancelled`，会话 ID 保留，没有发送提示词，两个进程都已退出 |
 
 自动审查明确拒绝时的载荷仍未观察到。目前只见过“升级为询问”（`decision: "escalated"`）和直接执行两种情况；测试中的一次外传请求由模型自己拒绝，没有到达审查。以后遇到时补充第 5 节的映射。原生 Windows 和 macOS 未实测。

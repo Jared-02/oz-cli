@@ -1,7 +1,7 @@
 import { agentEnv } from "../../core/config.mjs";
 import { binaryAvailable } from "../../lib/process.mjs";
 import { deferredAnswer } from "../../lib/text.mjs";
-import { AcpClient, AgyError } from "./acp.mjs";
+import { AcpClient, AcpError } from "./acp.mjs";
 import { SettingsQuery } from "./settings.mjs";
 
 const PHASES = { execute: "running", edit: "editing", delete: "editing", move: "editing" };
@@ -35,18 +35,23 @@ async function checkAuth(cwd) {
  */
 function failureKind({ code, message }, unlisted) {
   if (code === -32000) return "unauthorized";
-  if (unlisted || message.includes("network issue")) return "connection";
+  if (unlisted) return "connection";
   if (message.startsWith("Unknown model ID")) return "model_not_found";
+  if (message.includes("network issue")) return "connection";
   return "other";
 }
 
 /**
  * The saved agent mode for a native session, or null to keep the default mode it starts in.
- * Without the setting the task fails: the default mode may allow more than the user's own, such as plan.
+ * Throws when the settings are unknown: the default mode may allow more than the user's own, such as plan.
  */
 function savedMode({ config, error }, { modes }, notes) {
   if (error) throw error;
   const { agentMode, toolPermission } = config;
+  // agy reports "" for Default. A missing setting means that its report has changed.
+  if (typeof agentMode !== "string" || typeof toolPermission !== "string") {
+    throw new Error("agy did not report its agentMode and toolPermission settings.");
+  }
   // agy ranks strict above these two modes. Whether its ACP sessions do is unverified.
   if (!agentMode || (toolPermission === "strict" && ["auto", "accept-edits"].includes(agentMode))) return null;
   // agy itself uses the default mode where auto is not available.
@@ -141,8 +146,8 @@ class Turn {
   }
 
   addText(text, messageId) {
-    this.answer += text;
     if (text.trim()) this.declined = null;
+    this.answer += text;
     // agy 1.6.2 has no structured signal for an error within a turn. It sends the
     // error as one more message, whole in a single chunk, and reports end_turn.
     // Its model's own text never had this form: later messages begin with two
@@ -214,10 +219,11 @@ async function runTask(request, callbacks) {
   const args = request.addDirs.flatMap(dir => ["--add-dir", dir]);
   if (mode === "full") args.push("--dangerously-skip-permissions");
   const turn = new Turn(callbacks);
+  // Before agy acp, which would be left running if this process failed to start.
+  const query = mode === "native" || model === null ? new SettingsQuery({ cwd, env }) : null;
   const client = new AcpClient(args, { cwd, env }, {
     onMessage: callbacks.onEvent, onUpdate: event => turn.update(event), onRequest: message => turn.reply(message)
   });
-  const query = mode === "native" || model === null ? new SettingsQuery({ cwd, env }) : null;
 
   let prompting = false;
   function abort() {
@@ -263,8 +269,8 @@ async function runTask(request, callbacks) {
       result.errorMessage = "agy ended the turn with stop reason " + stopReason + ".";
     }
   } catch (error) {
-    if (error !== client.failure && !(error instanceof AgyError)) throw error;
-    result.failureKind = error instanceof AgyError ? failureKind(error, turn.unlisted) : "runtime_exited";
+    if (error !== client.failure && !(error instanceof AcpError)) throw error;
+    result.failureKind = error instanceof AcpError ? failureKind(error, turn.unlisted) : "runtime_exited";
     result.errorMessage = error.message;
   } finally {
     prompting = false;

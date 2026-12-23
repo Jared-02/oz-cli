@@ -70,12 +70,12 @@ The table describes Codex. Reviews accept `readonly` and `native`. Native review
 
 ## Antigravity (preview)
 
-`agy` changes often. oz drives it through `agy acp` and was verified with `agy` 1.6.2 on Linux (WSL2).
+`agy` changes often. oz drives it through `agy acp` and was verified with `agy` 1.6.2 and 1.6.3 on Linux (WSL2).
 
 - `auto`, `native` and `full` work. `agy` has no read-only mode that it enforces, so oz refuses `readonly` and reviews for it.
-- In `auto`, `agy` decides for itself when to leave the sandbox. In our runs it did so whenever the prompt asked, including for a deletion outside the workspace, so treat it as less strict than Codex.
+- In `auto`, `agy` decides for itself when to leave the sandbox. In our runs it deleted a directory outside the workspace because the prompt asked, so treat it as less strict than Codex.
 - `native` follows the settings in effect for your `agy`, including its agent mode. What they leave to a confirmation is declined, because nobody is there to approve it.
-- `agy` ends its turn after a declined request. `--resume` continues it, but `agy` can ask for the same approval again, even when the prompt says you agreed. Choose `--mode full` for such an action, or add an allow rule to your `agy` settings.
+- `agy` ends its turn after a declined permission request. `--resume` continues it, but `agy` can ask for the same approval again, even when the prompt says you agreed. Choose `--mode full` for such an action, or add an allow rule to your `agy` settings.
 - `--network` has no effect. Commands in the sandbox reach the domains your `agy` rules allow.
 - A model you leave unset comes from your `agy` settings. `agy models` lists the IDs that `--model` takes.
 

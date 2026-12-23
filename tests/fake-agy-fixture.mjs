@@ -44,6 +44,7 @@ async function config({ delay = 0, stdout, stderr = "", exit = 0 }) {
   process.stderr.write(stderr);
   process.stdout.write(stdout ?? JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "config", data: { config } } }));
   process.exitCode = exit;
+  record({ answered: "/config" });
 }
 
 function serve() {
@@ -138,6 +139,7 @@ function serve() {
     if (error) return send({ id, error });
     await sleep(scenario.delay?.[method] ?? 0);
     const result = await methods[method](params);
+    record({ answered: method });
     send({ id, result });
     if (["session/new", "session/resume"].includes(method)) await play(scenario.startup ?? []);
     if (method.startsWith("session/set_")) update({ sessionUpdate: "config_option_update", configOptions: configOptions() });
@@ -147,7 +149,7 @@ function serve() {
 }
 `);
   return {
-    /** Every invocation ({ argv, pid, cwd, env }) and every message agy received, in order. */
+    /** Every invocation ({ argv, pid, cwd, env }), message agy received and successful answer ({ answered }), in order. */
     log: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : []
   };
 }

@@ -4,9 +4,8 @@ import { spawnCommand } from "../../lib/process.mjs";
 
 const manifest = JSON.parse(fs.readFileSync(new URL("../../../.claude-plugin/plugin.json", import.meta.url), "utf8"));
 
-/** An error that agy reported. Lost connections reject with a plain Error. */
-export class AgyError extends Error {
-  /** @param {{ code?: number, message: string, data?: unknown }} error */
+/** An error reply from agy. Lost connections reject with a plain Error. */
+export class AcpError extends Error {
   constructor({ code, message, data }) {
     super(data === undefined ? message : message + "\n" + JSON.stringify(data));
     this.code = code;
@@ -76,9 +75,10 @@ export class AcpClient {
       this.send(reply);
     } else if (!message.method) {
       const request = this.pending.get(message.id);
-      this.pending.delete(message.id);
-      if (message.error) request?.reject(new AgyError(message.error));
+      if (message.error) request?.reject(new AcpError(message.error));
       else request?.resolve(message.result);
+      // Last, so that a reply oz cannot read leaves the request for fail() to reject.
+      this.pending.delete(message.id);
     }
   }
 

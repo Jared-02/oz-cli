@@ -38,6 +38,7 @@ function fixture(scenario) {
   }
   return {
     cwd, bin, env, cli, json, log,
+    lastReply: () => log().findLast(entry => entry.result || entry.error),
     methods: () => log().filter(entry => entry.method).map(({ method, params }) => [method, params]),
     sessions: () => log().filter(entry => entry.argv?.[0] === "acp"),
     queries: () => log().filter(entry => entry.argv?.[0] === "-p")
@@ -183,7 +184,7 @@ test("readonly and reviews are refused without starting agy or creating a job", 
 });
 
 test("a declined command is recorded in full", () => {
-  const { json, log } = fixture({ turn: [
+  const { json, lastReply } = fixture({ turn: [
     permission({ kind: "execute", title: "touch cmd.txt", rawInput: { CommandLine: command } }, autoReview)
   ] });
   const job = json(...task, "go");
@@ -195,7 +196,7 @@ test("a declined command is recorded in full", () => {
   assert.equal(denial.source, "session/request_permission");
   assert.equal(denial.rationale, null);
   assert.deepEqual(denial.raw._meta, autoReview);
-  assert.deepEqual(log().at(-1).result, { outcome: { outcome: "selected", optionId: "deny" } });
+  assert.deepEqual(lastReply().result, { outcome: { outcome: "selected", optionId: "deny" } });
   assert.equal(job.finalMessage, "");
 });
 
@@ -221,13 +222,13 @@ for (const [name, args, turn, ...notes] of [
 }
 
 test("a declined edit names its path, an answer needs no note and unknown requests get an error", () => {
-  const { json, log } = fixture({ turn: [
+  const { json, lastReply } = fixture({ turn: [
     permission(edit("/etc/hosts")), { request: "fs/read_text_file", params: { path: "/etc/passwd" } }, { text: "Stopped." }
   ] });
   const job = json(...task, "go");
   assert.deepEqual(job.denials.map(({ action, source }) => [action, source]),
     [["/etc/hosts", "session/request_permission"], ["fs/read_text_file", "fs/read_text_file"]]);
-  assert.equal(log().at(-1).error.code, -32601);
+  assert.equal(lastReply().error.code, -32601);
   assert.equal(job.finalMessage, "Stopped.");
   assert.deepEqual(job.notes, []);
 });
@@ -258,10 +259,10 @@ test("questions come back whole while agy hears they are deferred and goes on", 
     [[indent, features], { q1, q1_other: other, q2, q2_other: other }, { q1_other: deferred, q2_other: deferred }, [spaces, logging]],
     [[{ question: "Why?" }], { q1: { type: "string" } }, null, [{ ...asked, question: "Why?", options: null }]]
   ]) {
-    const { json, log } = fixture({ turn: [ask(...questions), form("call_ask", properties), { text: "I chose for now." }] });
+    const { json, lastReply, log } = fixture({ turn: [ask(...questions), form("call_ask", properties), { text: "I chose for now." }] });
     const job = json(...task, "go");
     assert.deepEqual(job.pendingQuestions.map(({ timestamp, ...question }) => question), expected);
-    assert.deepEqual(log().at(-1).result, content ? { action: "accept", content } : { action: "decline" });
+    assert.deepEqual(lastReply().result, content ? { action: "accept", content } : { action: "decline" });
     assert.deepEqual(log().find(({ method }) => method === "initialize").params.clientCapabilities, { elicitation: { form: {} } });
     assert.equal(job.finalMessage, "I chose for now.");
     assert.deepEqual(job.denials, []);
@@ -273,9 +274,9 @@ test("questions come back whole while agy hears they are deferred and goes on", 
 
 test("a form that is not agy's question is declined and reported", () => {
   for (const toolCallId of ["call_mcp", undefined]) {
-    const { json, log } = fixture({ turn: [ask({ question: "Why?" }), form(toolCallId, { key: { type: "string" }, key_other: other })] });
+    const { json, lastReply } = fixture({ turn: [ask({ question: "Why?" }), form(toolCallId, { key: { type: "string" }, key_other: other })] });
     const job = json(...task, "go");
-    assert.deepEqual(log().at(-1).result, { action: "decline" });
+    assert.deepEqual(lastReply().result, { action: "decline" });
     assert.deepEqual(job.denials.map(({ status, source, action }) => [status, source, action]),
       [["unhandled_request", "elicitation/create", "elicitation/create The agent has a question."]]);
     assert.equal(job.pendingQuestions.length, 1);
@@ -283,18 +284,19 @@ test("a form that is not agy's question is declined and reported", () => {
   }
 });
 
-for (const [name, scenario, method] of [
-  ["a running turn, whatever agy reports", { turn: [{ text: "Partial." }, { hold: true }], stopReason: "end_turn" }, "session/prompt"],
+for (const [name, scenario, method, resumable] of [
+  ["a running turn, whatever agy reports", { turn: [{ text: "Partial." }, { hold: true }], stopReason: "end_turn" }, "session/prompt", true],
   ["a session that is still starting", { silent: ["session/new"] }, "session/new"],
-  ["a session that waits for agy's settings", { query: { delay: 9000 } }, "session/new"],
-  ["an agy that no longer responds", { turn: [{ text: "Partial." }, { hold: true }], deaf: true }, "session/prompt"]
+  ["a session that waits for agy's settings", { query: { delay: 9000 } }, "session/new", true],
+  ["a session that is setting its mode", { silent: ["session/set_mode"] }, "session/set_mode", true],
+  ["a session that is setting its model", { silent: ["session/set_model"], settings: { model: "Gemini Neon (Low)" } }, "session/set_model", true],
+  ["an agy that no longer responds", { turn: [{ text: "Partial." }, { hold: true }], deaf: true }, "session/prompt", true]
 ]) {
   test(`cancel stops ${name}`, async () => {
     const { cwd, env, methods, queries, sessions } = fixture(scenario);
     const child = spawn(process.execPath, [SCRIPT, ...task, "go"], { cwd, env, stdio: "ignore" });
     const exited = once(child, "exit");
-    const waiting = Boolean(scenario.query);
-    const ready = () => methods().at(-1)?.[0] === method && (!waiting || listJobs()[0].remoteSessionId);
+    const ready = () => methods().at(-1)?.[0] === method && (!resumable || listJobs()[0].remoteSessionId);
     for (let i = 0; i < 200 && !ready(); i++) await sleep(20);
     const start = Date.now();
     // In this process, so that the exited child is reaped while cancel waits.
@@ -306,9 +308,9 @@ for (const [name, scenario, method] of [
     assertGone(...sessions(), ...queries());
     await exited;
     const turn = method === "session/prompt";
-    assert.deepEqual(methods().at(-1), turn ? ["session/cancel", { sessionId: job.remoteSessionId }] : [method, { cwd, mcpServers: [] }]);
+    assert.equal(methods().at(-1)[0], turn ? "session/cancel" : method);
     assert.equal(job.finalMessage, turn ? "Partial." : "");
-    assert.equal(Boolean(job.resumeCommand), turn || waiting);
+    assert.equal(Boolean(job.resumeCommand), Boolean(resumable));
     assert.deepEqual(job.notes, []);
   });
 }
@@ -329,6 +331,14 @@ for (const [name, scenario, failureKind, pattern] of [
     if (!scenario.errors) assert.deepEqual(job.touchedFiles, ["/work/kept.txt"]);
   });
 }
+
+test("an error reply that oz cannot read fails the job instead of leaving it waiting", () => {
+  const { json, sessions } = fixture({ errors: { "session/set_mode": { code: -32602, message: { toString: "bad" } } } });
+  const job = json(...task, "go");
+  assert.equal(job.failureKind, "runtime_exited");
+  assert.match(job.errorMessage, /could not process a reply message/);
+  assertGone(...sessions());
+});
 
 test("a turn that agy reports as cancelled is cancelled, whatever its text", () => {
   for (const turn of [undefined, [{ text: networkError }]]) {
@@ -404,6 +414,7 @@ test("a missing model list changes no other outcome", () => {
 });
 
 for (const [type, missing, event] of [
+  ["agent_message_chunk", "trim", { messageId: "x", content: { type: "text" } }],
   ["tool_call_update", "locations", { toolCallId: "call_x", kind: "edit", title: "File x", status: "completed" }],
   ["tool_call", "questions", { toolCallId: "call_x", name: "ask_question", kind: "other", title: "Run ask_question", status: "in_progress" }]
 ]) {
@@ -423,6 +434,7 @@ for (const [type, missing, event] of [
     assert.equal(job.denials.length, 1);
     assert.deepEqual(job.touchedFiles, ["/work/kept.txt"]);
     assertGone(...sessions());
+    assert.deepEqual(fs.readdirSync(path.join(process.env.OZ_HOME, "locks")), []);
     assert.equal(json(...task, "--resume", job.jobId, "again").remoteSessionId, job.remoteSessionId);
     assert.equal(methods().at(-1)[0], "session/prompt");
   });
@@ -504,6 +516,24 @@ test("a saved model that the session does not list is left out with a note", () 
   }
 });
 
+test("settings without the permission fields fail a native job before the prompt", () => {
+  for (const missing of ["agentMode", "toolPermission"]) {
+    const config = { agentMode: "auto", toolPermission: "strict", model: "", [missing]: undefined };
+    const { json, methods } = fixture({ query: { stdout: JSON.stringify({ command: { data: { config } } }) } });
+    const job = json(...task, "--mode", "native", "go");
+    assert.equal(job.failureKind, "other");
+    assert.match(job.errorMessage, /did not report its agentMode and toolPermission/);
+    assert.equal(methods().at(-1)[0], "session/new");
+    assert.equal(json(...task, "go").status, "completed");
+  }
+});
+
+test("a failed settings query is not taken for a lost connection", () => {
+  const job = fixture({ unlisted: true, query: { stdout: "", exit: 1 } }).json(...task, "--mode", "native", "go");
+  assert.equal(job.failureKind, "other");
+  assert.deepEqual(job.notes, []);
+});
+
 for (const [name, query, pattern] of [
   ["exits with an error", { stdout: "", stderr: "error: settings.json is not valid", exit: 1 }, /did not report its settings\.\nerror: settings\.json/],
   ["answers a prompt instead", { stdout: JSON.stringify({ status: "SUCCESS", response: "Not a recognized command." }) }, /Not a recognized command/],
@@ -525,29 +555,33 @@ for (const [name, query, pattern] of [
 }
 
 test("the settings query runs where the task does, with a fixed argument list", () => {
-  const { json, queries } = fixture();
+  const { json, queries, sessions } = fixture();
   const cwd = fs.realpathSync(makeTempDir());
   json(...task, "--cwd", cwd, "go");
   const [{ argv, cwd: ran, env }] = queries();
   assert.deepEqual(argv, ["-p", "/config", "--output-format", "json", "--settings", '{"disableSlashCommands":false}']);
   assert.equal(ran, cwd);
-  assert.deepEqual(env, { ...env, OZ_DEPTH: "1" });
+  assert.equal(env.OZ_DEPTH, "1");
+  assert.deepEqual(env, sessions()[0].env);
 });
 
 function assertGone(...processes) {
+  assert.ok(processes.length);
   for (const { pid } of processes) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 }
 
-for (const [name, scenario, status] of [
-  ["succeeds long before the session is ready", { delay: { "session/new": 500 } }, "completed"],
-  ["fails long before the session is ready", { delay: { "session/new": 500 }, query: { stdout: "", exit: 1 } }, "failed"],
-  ["ends after the session is ready", { query: { delay: 500 } }, "completed"]
+for (const [name, scenario, status, order] of [
+  ["succeeds long before the session is ready", { delay: { "session/new": 500 } }, "completed", ["/config", "session/new"]],
+  ["fails long before the session is ready", { delay: { "session/new": 500 }, query: { stdout: "", exit: 1 } }, "failed",
+    ["/config", "session/new"]],
+  ["ends after the session is ready", { query: { delay: 500 } }, "completed", ["session/new", "/config"]]
 ]) {
   test(`a settings query that ${name} is applied in turn`, () => {
-    const { json, methods, queries, sessions } = fixture({ settings: { agentMode: "plan" }, ...scenario });
+    const { json, log, methods, queries, sessions } = fixture({ settings: { agentMode: "plan" }, ...scenario });
     const job = json(...task, "--mode", "native", "go");
     assert.equal(job.status, status, job.errorMessage);
     assert.ok(job.resumeCommand);
+    assert.deepEqual(log().map(({ answered }) => answered).filter(answered => order.includes(answered)), order);
     assert.deepEqual(methods().slice(2).map(([method]) => method), status === "completed" ? ["session/set_mode", "session/prompt"] : []);
     assertGone(...queries(), ...sessions());
   });
