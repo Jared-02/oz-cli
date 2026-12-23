@@ -234,9 +234,6 @@ async function runTask(request, callbacks) {
     status: "failed", remoteSessionId: null, remoteTurnId: null, ephemeral: false, finalMessage: "",
     touchedFiles: [], failureKind: null, errorMessage: null, notes: []
   };
-  if (request.requestedNetwork) {
-    result.notes.push("agy decides network access through its own permission rules. --network had no effect.");
-  }
   try {
     await client.initialize();
     const params = { cwd, mcpServers: [] };
@@ -317,8 +314,5 @@ export const agy = {
   checkAvailability,
   checkAuth,
   runTask,
-  async cancel() {
-    return { cancelled: false, detail: "Each agy job has its own process. There is no shared turn to interrupt." };
-  },
   formatResumeCommand: id => `agy --conversation ${id}`
 };

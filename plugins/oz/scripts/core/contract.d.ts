@@ -106,7 +106,7 @@ export interface TargetAdapter {
   readonly displayName: string;
   /** Modes the target cannot honor, with the reason shown to the user. Without readonly there are no reviews. */
   readonly unsupportedModes?: Partial<Record<JobRecord["mode"], string>>;
-  /** False when oz cannot turn the target's network access on or off. Its jobs record network as native. */
+  /** False when oz cannot turn the target's network access on or off. Its jobs record network as native, and Core notes that a value the user set had no effect. */
   readonly controlsNetwork?: boolean;
 
   /** Runs before every job. */
@@ -125,8 +125,11 @@ export interface TargetAdapter {
   runTask(request: AdapterTaskRequest, callbacks: AdapterCallbacks): Promise<AdapterTaskResult>;
   /** The target's native review. Core sends adversarial reviews through runTask. */
   runReview?(request: AdapterReviewRequest, callbacks: AdapterCallbacks): Promise<AdapterReviewResult>;
-  /** Fallback from another process, after the job's owner exited without a final status. Normal cancellation uses signal. */
-  cancel(job: JobRecord): Promise<{ cancelled: boolean; detail: string }>;
+  /**
+   * Fallback from another process, after the job's owner exited without a final status. Normal cancellation uses signal.
+   * For targets whose turn can outlive the owner.
+   */
+  cancel?(job: JobRecord): Promise<{ cancelled: boolean; detail: string }>;
 
   formatResumeCommand(remoteSessionId: string): string;
 
@@ -142,8 +145,6 @@ export interface AdapterTaskRequest {
   mode: "auto" | "readonly" | "native" | "full";
   /** Resolved by Core. native means do not override. */
   network: "on" | "off" | "native";
-  /** The user's own setting, from a flag or oz configuration. Null when network is a default or inherited by a resume. */
-  requestedNetwork: "on" | "off" | null;
   /** Absolute paths. */
   addDirs: string[];
   model: string | null;

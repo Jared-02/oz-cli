@@ -587,6 +587,18 @@ test("only a network setting the user made is reported as ineffective", () => {
   assert.match(notes().join(), /--network had no effect/);
 });
 
+test("a background job reports the ineffective network setting next to agy's own notes", () => {
+  const { json } = fixture({ settings: { model: "Retired Model (High)" } });
+  const { jobId } = json(...task, "--background", "--network", "off", "go");
+  json("status", jobId, "--wait");
+  const { status, network, notes } = json("result", jobId);
+  assert.equal(status, "completed");
+  assert.equal(network, "native");
+  assert.equal(notes.length, 2);
+  assert.match(notes[0], /--network had no effect/);
+  assert.match(notes[1], /Retired Model/);
+});
+
 test("agy gets the delegation depth and no host identity", () => {
   const { env, json, log } = fixture();
   Object.assign(env, { OZ_HOST: "claude", OZ_HOST_SESSION_ID: "outer", OZ_TRANSCRIPT_PATH: "transcript", OZ_DEPTH: "1" });
@@ -617,7 +629,7 @@ test("a task ends after its agy process and reports the model ID agy lists, with
     let last;
     const none = () => {};
     await agy.runTask({
-      jobId: "job-00000000", cwd, workspaceRoot: cwd, prompt: "go", mode: "auto", network: "on", requestedNetwork: null,
+      jobId: "job-00000000", cwd, workspaceRoot: cwd, prompt: "go", mode: "auto", network: "on",
       addDirs: [], model, effort, resumeRemoteSessionId: null, outputSchema: null, depth: 1, env,
       signal: new AbortController().signal
     }, {
