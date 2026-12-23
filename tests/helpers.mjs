@@ -31,6 +31,8 @@ export function run(command, args, options = {}) {
     encoding: "utf8",
     input: options.input,
     timeout: options.timeout,
+    // oz treats SIGTERM as a request to cancel, which a stuck run never finishes.
+    killSignal: "SIGKILL",
     shell: options.shell ?? (process.platform === "win32" && !path.isAbsolute(command)),
     windowsHide: true
   });

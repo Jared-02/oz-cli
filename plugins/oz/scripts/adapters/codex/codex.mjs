@@ -37,6 +37,7 @@ import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { agentEnv } from "../../core/config.mjs";
 import { resolveClaudeSessionPath } from "./claude-session-transfer.mjs";
 import { binaryAvailable } from "../../lib/process.mjs";
+import { truncate } from "../../lib/text.mjs";
 
 const TASK_THREAD_PREFIX = "oz";
 const EXTERNAL_AGENT_IMPORT_COMPLETED = "externalAgentConfig/import/completed";
@@ -71,10 +72,14 @@ async function delegationSettings(client, request) {
   /** @type {import("./app-server-protocol").TurnStartParams["sandboxPolicy"]} */
   let sandboxPolicy = null;
   let writableRoots;
-  if (mode === "auto" || (mode === "native" && addDirs.length)) {
-    const response = await client.request("config/read", { cwd, includeLayers: false });
-    const roots = response.config.sandbox_workspace_write?.writable_roots ?? [];
+  let reviewModel = null;
+  if (review || mode === "auto" || (mode === "native" && addDirs.length)) {
+    const { config: current } = await client.request("config/read", { cwd, includeLayers: false });
+    const roots = current.sandbox_workspace_write?.writable_roots ?? [];
     writableRoots = [...new Set([...roots, ...addDirs])];
+    // Codex runs reviews on review_model when it is set, even over an explicit
+    // thread model, and the thread response does not mention it.
+    if (review) reviewModel = current.review_model ?? null;
   }
   const networkAccess = network === "on";
   if (mode === "native") {
@@ -101,7 +106,7 @@ async function delegationSettings(client, request) {
         excludeTmpdirEnvVar: false, excludeSlashTmp: false };
     }
   }
-  return { thread, sandboxPolicy, notes };
+  return { thread, sandboxPolicy, reviewModel, notes };
 }
 
 /** @returns {UserInput[]} */
@@ -114,10 +119,10 @@ function shorten(text, limit = 72) {
   if (!normalized) {
     return "";
   }
-  if (normalized.length <= limit) {
+  if (truncate(normalized, limit) === normalized) {
     return normalized;
   }
-  return `${normalized.slice(0, limit - 3)}...`;
+  return `${truncate(normalized, limit - 3)}...`;
 }
 
 function looksLikeVerificationCommand(command) {
@@ -147,11 +152,11 @@ function extractTurnId(message) {
 
 function collectTouchedFiles(fileChanges) {
   const paths = new Set();
-  for (const fileChange of fileChanges) {
-    for (const change of fileChange.changes ?? []) {
-      if (change.path) {
-        paths.add(change.path);
-      }
+  for (const { status, changes } of fileChanges) {
+    if (status !== "completed") continue;
+    for (const change of changes) {
+      paths.add(change.path);
+      if (change.kind.type === "update" && change.kind.move_path) paths.add(change.kind.move_path);
     }
   }
   return [...paths];
@@ -389,6 +394,12 @@ function applyTurnNotification(state, message) {
     case "item/autoApprovalReview/started":
     case "autoApprovalReview/strictReviewRequired":
       state.callbacks.onProgress({ message: message.method });
+      break;
+    case "model/rerouted":
+      if (message.params.threadId !== state.threadId) break;
+      state.callbacks.onRemoteSession({
+        remoteSessionId: state.threadId, remoteTurnId: state.turnId, model: message.params.toModel
+      });
       break;
     case "guardianWarning":
       state.callbacks.onLog(message.method, message.params.message);
@@ -734,7 +745,7 @@ async function run(request, callbacks) {
   const review = "target" in request;
   return withAppServer(request.cwd, { env: request.env, callbacks }, async client => {
     signal.throwIfAborted();
-    const { thread, sandboxPolicy, notes } = await delegationSettings(client, request);
+    const { thread, sandboxPolicy, reviewModel, notes } = await delegationSettings(client, request);
     signal.throwIfAborted();
     const resume = !review && request.resumeRemoteSessionId;
     const response = resume
@@ -749,7 +760,12 @@ async function run(request, callbacks) {
       const enabled = policy.type === "dangerFullAccess" || policy.networkAccess === true || policy.networkAccess === "enabled";
       network = enabled ? "on" : "off";
     }
-    callbacks.onRemoteSession({ remoteSessionId: threadId, remoteTurnId: null, network });
+    callbacks.onRemoteSession({
+      remoteSessionId: threadId, remoteTurnId: null, network,
+      model: reviewModel ?? response.model,
+      // A task's effort goes out with turn/start, after this response.
+      effort: request.effort ?? response.reasoningEffort
+    });
     if (!review && !resume) {
       await client.request("thread/name/set", { threadId, name: buildTaskThreadName(request.prompt) });
     }

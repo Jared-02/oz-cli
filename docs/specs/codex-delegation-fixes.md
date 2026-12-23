@@ -1,6 +1,6 @@
 # Spec：Codex 委派修复与实际模型显示
 
-> 状态：待实现
+> 状态：已实现
 > 日期：2026-12-23
 > 依据：[PRD](../prd.md) 的目标与原则。本文只写这一批改动的行为、落点和验收。
 > 验证环境：`codex-cli 0.179.0`，Linux（WSL2）
@@ -31,7 +31,7 @@
 - **证据**：已复现。`reason` 为 `clear` 或 `resume` 的 `SessionEnd` 都会取消任务。
 - **行为**：这两种情况保留运行中的任务；其他原因（含缺失或未知的 `reason`）仍按现状取消。
 - **落点**：`session-lifecycle-hook.mjs` 读取 `input.reason`。判断放在脚本里而不是 `hooks.json` 的 matcher，便于测试，也让未知原因保持现有行为。
-- **已知边界**：任务仍归原会话。若切换后宿主会话 ID 改变，默认列表里看不到它，可用 `oz status <job-id>` 或 `--all` 查看。官方文档没有说明 `/clear` 后宿主的后台 Bash 是否继续运行，实现时在 Claude Code 里手动确认，并把结果写进 `SKILL.md`。
+- **已知边界**：任务仍归原会话。若切换后宿主会话 ID 改变，默认列表里看不到它，可用 `oz status <job-id>` 或 `--all` 查看。官方文档没有说明 `/clear` 后宿主的后台 Bash 是否继续运行。在 Claude Code 2.1.355 中实测：后台 Bash 继续运行，会话 ID 改变，任务完成时仍会通知清空后的会话。`/resume` 切换未实测。
 - **验收**：对 `clear`、`resume`、`prompt_input_exit`、`other` 和缺失 `reason` 各测一次。
 
 ### F3 环境文件无限增长
@@ -64,19 +64,20 @@
 
 - **证据**：读代码，oz 从不调用 `thread/unsubscribe`；隔离环境中确认该接口可用。upstream 报告称，未卸载的线程会让每个任务的 MCP 进程留到 Broker 退出（openai/codex-plugin-cc#869）。
 - **改法**：由 Broker 在客户端断开时处理。该客户端的轮次结束或中断后，对它拥有的主线程调用 `thread/unsubscribe`。这样正常完成、取消和客户端崩溃走同一条路径。直连模式的 app-server 随任务退出，无需处理。
-- **验收**：完成、取消、客户端被杀三种情况下各卸载一次；卸载后可以续接同一线程；仍在运行的轮次不受影响。
+- **实测**：退订不会立即卸载。Codex 0.179.0 在线程空闲一段时间后才关闭它，时长由用户配置 `thread_unload_delay_secs` 决定。默认配置下，退订 8 秒后线程和它的 MCP 进程仍在，5 分钟后都已关闭。oz 不覆盖这项配置。同一线程的 `thread/resume` 要等上一个客户端的中断和退订都返回后再转发，否则较晚生效的退订会让新客户端收不到事件。
+- **验收**：完成、取消、客户端被杀三种情况下各退订一次；退订后可以续接同一线程；仍在运行的轮次不受影响。
 
 ### F8 Codex 升级后仍复用旧 Broker
 
 - **证据**：读代码，Broker 记录不含 Codex 版本；upstream 报告称升级后的审查因此失去命令执行能力（openai/codex-plugin-cc#863）。
-- **改法**：Broker 记录启动时的 `codex --version`。复用前与当前版本比较，不一致时本次走直连，旧 Broker 由空闲超时自行退出。`setup` 复用现有 Broker 时做同样比较。
+- **改法**：Broker 记录启动时的 `codex --version`。复用前与当前版本比较，不一致时本次走直连，旧 Broker 由空闲超时自行退出。比较在探活之前进行，因为探活连接会重置旧 Broker 的空闲计时。`setup` 复用现有 Broker 时做同样比较。
 - **不做**：不主动关闭旧 Broker，它可能正服务另一个窗口。
 - **验收**：版本变化后新任务走直连且成功；旧 Broker 上运行中的任务不受影响，空闲后退出。
 
 ### F9 Ctrl+C 与关闭终端被记为 `orphaned`
 
 - **证据**：已复现。`SIGINT`、`SIGHUP` 直接结束进程，之后记录为 `failed`（`orphaned`）；`SIGTERM` 则正确记为 `cancelled`。
-- **改法**：`core/jobs.mjs` 的 `runJob()` 让前两个信号走同一条取消路径。二者只拦截一次，第二次 Ctrl+C 仍可强制退出。
+- **改法**：`core/jobs.mjs` 的 `runJob()` 让前两个信号走同一条取消路径。`SIGINT` 只拦截一次，第二次 Ctrl+C 仍可强制退出。`SIGHUP` 持续拦截：关闭终端时 shell 和内核可能各发一次，实测只拦截一次时 30 次关闭有 27 次仍记为 `orphaned`，持续拦截时 30 次都记为 `cancelled`。
 - **验收**：三种信号都得到 `cancelled`；远端轮次收到中断；第二次 `SIGINT` 能结束卡住的进程。
 
 ## 3. 改进项：显示实际模型
@@ -102,7 +103,7 @@ effectiveEffort: string | null;  // 目标报告的实际推理档；未知为 n
 
 | 字段 | 来源 |
 |---|---|
-| 实际模型 | 线程响应的 `model`；之后收到本线程的 `model/rerouted` 时改为 `toModel` |
+| 实际模型 | 线程响应的 `model`。原生审查优先取 `config/read` 的 `review_model`：实测它一旦设置就会用于审查，连显式 `--model` 也被覆盖，而线程响应不反映它。之后收到本线程的 `model/rerouted` 时改为 `toModel` |
 | 实际推理档 | 请求显式传入的 `effort`，否则取线程响应的 `reasoningEffort`。任务的 `effort` 随 `turn/start` 发送，线程响应不会反映它 |
 
 ### 显示
@@ -130,3 +131,5 @@ effectiveEffort: string | null;  // 目标报告的实际推理档；未知为 n
 每步都要通过 `npm test` 和 `npm run build`。`README.md` 和 `SKILL.md` 随 F2 与模型显示同步更新。
 
 全部完成后，用真实 Codex 跑三次小任务：标题含 emoji 的任务、继承模型的任务、任务运行中执行 `/clear`。
+
+三次均已通过（2026-12-23，`codex-cli 0.179.0`）。继承模型的任务另外续接了一次，请求值仍为 `null`。

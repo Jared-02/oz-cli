@@ -291,7 +291,7 @@ async function scriptedTurn(state, threadId, turnId, payload) {
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log("codex-cli test");
+  console.log("codex-cli " + (process.env.FAKE_CODEX_VERSION ?? "test"));
   process.exit(0);
 }
 if (args[0] === "app-server" && args[1] === "--help") {
@@ -326,7 +326,13 @@ rl.on("line", async (line) => {
     return;
   }
 
-  const message = JSON.parse(line);
+  // The real app-server never replies to a request with a lone surrogate.
+  let malformed = false;
+  const message = JSON.parse(line, (_, value) => {
+    malformed ||= typeof value === "string" && /\\p{Cs}/u.test(value);
+    return value;
+  });
+  if (malformed) return fs.appendFileSync(STATE_PATH + ".order", "ignored " + message.method + "\\n");
   const state = loadState();
 
   if (message.method === undefined && pendingReplies) {
@@ -371,7 +377,8 @@ rl.on("line", async (line) => {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: scenario.sandbox ?? { type: "readOnly", networkAccess: false }, reasoningEffort: null } });
+        if (scenario.startDelay) await sleep(scenario.startDelay);
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || scenario.config?.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: scenario.sandbox ?? { type: "readOnly", networkAccess: false }, reasoningEffort: message.params.config?.model_reasoning_effort ?? scenario.config?.model_reasoning_effort ?? null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
         break;
       }
@@ -400,15 +407,24 @@ rl.on("line", async (line) => {
 
       case "thread/resume": {
         state.lastThreadResume = message.params;
+        fs.appendFileSync(STATE_PATH + ".order", "resume " + message.params.threadId + "\\n");
         if (requiresExperimental("persistExtendedHistory", message, state) || requiresExperimental("persistFullHistory", message, state)) {
           throw new Error("thread/resume.persistFullHistory requires experimentalApi capability");
         }
         const thread = ensureThread(state, message.params.threadId);
         thread.updatedAt = now();
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: scenario.sandbox ?? { type: "readOnly", networkAccess: false }, reasoningEffort: null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || scenario.config?.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: scenario.sandbox ?? { type: "readOnly", networkAccess: false }, reasoningEffort: message.params.config?.model_reasoning_effort ?? scenario.config?.model_reasoning_effort ?? null } });
         break;
       }
+
+      case "thread/unsubscribe":
+        (state.unsubscribes ??= []).push(message.params.threadId);
+        saveState(state);
+        if (scenario.unsubscribeDelay) await sleep(scenario.unsubscribeDelay);
+        fs.appendFileSync(STATE_PATH + ".order", "unsubscribed " + message.params.threadId + "\\n");
+        send({ id: message.id, result: { status: "unsubscribed" } });
+        break;
 
       case "externalAgentConfig/import": {
         if (BEHAVIOR === "external-import-unsupported") {
@@ -507,6 +523,7 @@ rl.on("line", async (line) => {
         state.lastTurnStart = { ...message.params, pid: process.pid, turnId, prompt };
         saveState(state);
         const earlyCompletion = BEHAVIOR === "with-subagent-early-completion";
+        if (scenario.startDelay) await sleep(scenario.startDelay);
         if (!earlyCompletion) send({ id: message.id, result: { turn: buildTurn(turnId) } });
 
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
@@ -693,6 +710,8 @@ rl.on("line", async (line) => {
 	            }
 	          });
 	        }
+	        if (scenario.interruptDelay) await sleep(scenario.interruptDelay);
+	        fs.appendFileSync(STATE_PATH + ".order", "interrupted " + message.params.threadId + "\\n");
 	        send({ id: message.id, result: {} });
 	        break;
 	      }

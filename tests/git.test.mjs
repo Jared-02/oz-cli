@@ -133,20 +133,51 @@ test("collectReviewContext skips untracked directories in working tree review", 
   assert.match(context.content, /### \.claude\/worktrees\/agent-test\/\n\(skipped: directory\)/);
 });
 
-test("collectReviewContext skips broken untracked symlinks instead of crashing", () => {
+test("collectReviewContext records untracked symlinks by target and never reads through them", () => {
   const cwd = makeTempDir();
   initGitRepo(cwd);
   fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
   run("git", ["add", "app.js"], { cwd });
   run("git", ["commit", "-m", "init"], { cwd });
-  fs.symlinkSync("missing-target", path.join(cwd, "broken-link"));
+  const outside = path.join(makeTempDir(), "outside.txt");
+  fs.writeFileSync(outside, "OUTSIDE_MARKER");
+  const links = { broken: "missing-target", outside, inside: "app.js", directory: path.dirname(outside) };
+  for (const [name, target] of Object.entries(links)) fs.symlinkSync(target, path.join(cwd, name));
 
   const target = resolveReviewTarget(cwd, {});
   const context = collectReviewContext(cwd, target);
 
   assert.equal(target.mode, "working-tree");
-  assert.match(context.content, /### broken-link/);
-  assert.match(context.content, /skipped: broken symlink or unreadable file/i);
+  for (const [name, target] of Object.entries(links)) {
+    assert.ok(context.content.includes(`### ${name}\n(symlink to ${target})`), name);
+  }
+  assert.doesNotMatch(context.content, /OUTSIDE_MARKER|console\.log/);
+});
+
+test("collectReviewContext keeps unusual file names and the first status column", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "a.txt"), "one\n");
+  fs.writeFileSync(path.join(cwd, "改.txt"), "one\n");
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.writeFileSync(path.join(cwd, "a.txt"), "two\n");
+  fs.writeFileSync(path.join(cwd, "改.txt"), "two\n");
+  for (const name of ["café.js", "中文.js", "with space.js"]) fs.writeFileSync(path.join(cwd, name), `body of ${name}`);
+
+  const { content, changedFiles } = collectReviewContext(cwd, resolveReviewTarget(cwd, {}));
+  assert.ok(content.startsWith("## Git Status\n\n M a.txt\n M 改.txt\n"));
+  assert.match(content, /\?\? 中文\.js/);
+  for (const name of ["café.js", "中文.js", "with space.js"]) {
+    assert.ok(content.includes(`### ${name}\n\`\`\`\nbody of ${name}`), name);
+  }
+  assert.deepEqual(changedFiles, ["a.txt", "café.js", "with space.js", "中文.js", "改.txt"]);
+
+  run("git", ["checkout", "-b", "feature"], { cwd });
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "names"], { cwd });
+  const branch = collectReviewContext(cwd, resolveReviewTarget(cwd, { base: "main" }));
+  assert.deepEqual(new Set(branch.changedFiles), new Set(changedFiles));
 });
 
 test("collectReviewContext falls back to lightweight context for larger adversarial reviews", () => {

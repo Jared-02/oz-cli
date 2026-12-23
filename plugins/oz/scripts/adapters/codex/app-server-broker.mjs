@@ -5,7 +5,7 @@ import readline from "node:readline";
 import { parseArgs } from "../../lib/args.mjs";
 import { parseBrokerEndpoint } from "../../lib/broker-endpoint.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./app-server.mjs";
-import { claimBroker } from "./broker-lifecycle.mjs";
+import { claimBroker, codexVersion } from "./broker-lifecycle.mjs";
 import { serverReply } from "./interactions.mjs";
 
 const idleMs = Number(process.env.OZ_BROKER_IDLE_MS ?? 300000);
@@ -22,12 +22,14 @@ async function serve(cwd, endpoint, pidFile) {
   const threads = new Map();
   const turns = new Map();
   const pending = new Map();
+  const unloading = new Map();
   let nextId = 0;
   let reserved;
   let request;
   let timer;
   let stopping = false;
   const server = net.createServer(accept);
+  const version = codexVersion(cwd);
   const upstream = await CodexAppServerClient.connect(cwd, { disableBroker: true });
 
   function idle() {
@@ -68,18 +70,36 @@ async function serve(cwd, endpoint, pidFile) {
   function disconnect(socket) {
     if (!sockets.delete(socket) || stopping) return;
     if (reserved === socket) reserved = null;
+    // A pending reply may still hand this client a thread or turn. In that
+    // case receive() cleans up once it has arrived.
+    if (request?.socket !== socket) abandon(socket);
+    idle();
+  }
+
+  function abandon(socket) {
+    const owned = [];
     for (const [id, owner] of threads) {
-      if (owner.socket === socket) threads.delete(id);
+      if (owner.socket !== socket) continue;
+      threads.delete(id);
+      if (!owner.child) owned.push(id);
     }
     for (const [id, entry] of pending) {
       if (entry.socket !== socket) continue;
       pending.delete(id);
       upstream.sendMessage(serverReply(entry.message));
     }
+    const interrupts = [];
     for (const [turnId, owner] of turns) {
-      if (owner.socket === socket) interrupt(owner.threadId, turnId);
+      if (owner.socket === socket) interrupts.push(interrupt(owner.threadId, turnId));
     }
-    idle();
+    // Codex keeps a thread and its MCP servers loaded while the broker is
+    // subscribed. A failure changes nothing for the client, which is gone.
+    const stopped = Promise.all(interrupts);
+    for (const threadId of owned) {
+      unloading.set(threadId, stopped
+        .then(() => upstream.request("thread/unsubscribe", { threadId })).catch(() => {})
+        .finally(() => unloading.delete(threadId)));
+    }
   }
 
   function route(message) {
@@ -123,7 +143,10 @@ async function serve(cwd, endpoint, pidFile) {
       return;
     }
     if (params.item?.type === "collabAgentToolCall") {
-      for (const id of params.item.receiverThreadIds) threads.set(id, { socket, child: true });
+      // A subagent can also message the main thread, which stays the client's own.
+      for (const id of params.item.receiverThreadIds) {
+        if (!threads.has(id)) threads.set(id, { socket, child: true });
+      }
     }
     send(socket, message);
   }
@@ -148,6 +171,12 @@ async function serve(cwd, endpoint, pidFile) {
       return;
     }
     if (method === "initialize") return send(socket, { id, result: { userAgent: "oz-broker" } });
+    // The previous client's unsubscribe must not land after this resume, or
+    // the new client would never hear from the thread.
+    if (method === "thread/resume") {
+      await unloading.get(params.threadId);
+      if (stopping || !sockets.has(socket)) return;
+    }
     const interrupting = method === "turn/interrupt";
     // Once a thread is loaded, replaying the job on a direct server
     // would create a second writer. Reserve the whole connection.
@@ -162,25 +191,21 @@ async function serve(cwd, endpoint, pidFile) {
       return shutdown();
     }
     if (!interrupting) {
-      request = { early: method.endsWith("/start") || method === "thread/resume" ? [] : null };
+      request = { socket, early: method.endsWith("/start") || method === "thread/resume" ? [] : null };
     }
     try {
       const result = await upstream.request(method, params);
-      const connected = sockets.has(socket) && !stopping;
-      if (connected && (method === "thread/start" || method === "thread/resume")) {
+      if (method === "thread/start" || method === "thread/resume") {
         threads.set(result.thread.id, { socket });
       }
       if (method === "turn/start" || method === "review/start") {
         const threadId = result.reviewThreadId ?? params.threadId;
-        if (connected) {
-          // Route turn/completed even if the reply already reports a terminal status.
-          threads.set(threadId, { socket });
-          turns.set(result.turn.id, { socket, threadId });
-        } else if (!stopping && result.turn.status === "inProgress") {
-          interrupt(threadId, result.turn.id);
-        }
+        threads.set(threadId, { socket });
+        // Route turn/completed even if the reply already reports a terminal
+        // status. Without a client there is nothing to route or interrupt then.
+        if (sockets.has(socket) || result.turn.status === "inProgress") turns.set(result.turn.id, { socket, threadId });
       }
-      if (connected) send(socket, { id, result });
+      send(socket, { id, result });
     } catch (error) {
       if (!upstream.exitResolved) send(socket, { id, error: { code: error.rpcCode ?? -32000, message: error.message } });
     } finally {
@@ -188,6 +213,7 @@ async function serve(cwd, endpoint, pidFile) {
         const { early } = request;
         request = null;
         early?.forEach(route);
+        if (!sockets.has(socket) && !stopping) abandon(socket);
       }
       idle();
     }
@@ -214,7 +240,7 @@ async function serve(cwd, endpoint, pidFile) {
   process.on("SIGTERM", () => shutdown());
   process.on("SIGINT", () => shutdown());
   server.listen(parseBrokerEndpoint(endpoint).path, () => {
-    session.publish();
+    session.publish(version);
     idle();
   });
 }

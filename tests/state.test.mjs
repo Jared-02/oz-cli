@@ -191,6 +191,30 @@ test("cancel uses the adapter fallback only after a dead owner left no terminal 
   assert.match(fs.readFileSync(job.logFile, "utf8"), /fallback called/);
 });
 
+test("repeated SIGHUP is survived and a second SIGINT ends a stuck owner", { skip: process.platform === "win32" }, async t => {
+  const [{ child, done }] = await contenders(t, [...run, "ignore abort"]);
+  await running();
+  for (const signal of ["SIGHUP", "SIGHUP", "SIGINT"]) {
+    child.kill(signal);
+    await sleep(100);
+  }
+  assert.equal(child.signalCode, null);
+  child.kill("SIGINT");
+  await done;
+  assert.equal(child.signalCode, "SIGINT");
+});
+
+test("records without effective fields render the requested values", async () => {
+  const { data } = await cli(...run, "--model", "picked", "go");
+  assert.match(data.effectiveModel === null && readJob(data.jobId).output.rendered, /Model: picked \| Effort: inherited/);
+  const { effectiveModel, effectiveEffort, ...old } = readJob(data.jobId);
+  save({ ...old, status: "running", pid: process.pid, output: null });
+  const status = await cli("status", data.jobId);
+  assert.match(status.text, /Model: picked \| Effort: inherited/);
+  assert.equal(status.data.effectiveModel, null);
+  save(old);
+});
+
 test("cancel escalates a stuck owner and invokes fallback only after its exit", async t => {
   const [{ child, done }] = await contenders(t, [...run, "ignore abort"]);
   const job = await running();

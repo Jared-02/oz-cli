@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { spawnCommand, terminateProcessTree } from "../../lib/process.mjs";
+import { binaryAvailable, isAlive, spawnCommand, terminateProcessTree } from "../../lib/process.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../../lib/broker-endpoint.mjs";
 import { home, atomicWrite, tryLock } from "../../core/store.mjs";
 import { resolveWorkspaceRoot } from "../../lib/workspace.mjs";
@@ -30,6 +30,10 @@ export function loadBrokerSession(cwd) {
   return readSession(stateFile(cwd));
 }
 
+export function codexVersion(cwd, env = process.env) {
+  return binaryAvailable("codex", ["--version"], { cwd, env }).detail;
+}
+
 // Only the listening broker publishes its endpoint. A simultaneous cold start
 // that loses this lock exits before spawning a second shared app-server.
 export function claimBroker(cwd, endpoint, pidFile) {
@@ -38,9 +42,9 @@ export function claimBroker(cwd, endpoint, pidFile) {
   if (!release) return null;
   const sessionDir = path.dirname(pidFile);
   return {
-    publish() {
+    publish(version) {
       fs.writeFileSync(pidFile, process.pid + "\n");
-      atomicWrite(file, { endpoint, pidFile, pid: process.pid, sessionDir });
+      atomicWrite(file, { endpoint, pidFile, pid: process.pid, sessionDir, codexVersion: version });
     },
     close() {
       const current = readSession(file);
@@ -86,9 +90,17 @@ export async function sendBrokerShutdown(endpoint) {
   });
 }
 
-export async function ensureBrokerSession(cwd, { env = process.env } = {}) {
+// Returns null when the caller should connect directly.
+export async function ensureBrokerSession(cwd, { env = process.env, start = true } = {}) {
   const existing = loadBrokerSession(cwd);
-  if (existing && await ready(existing.endpoint)) return existing;
+  if (existing && existing.codexVersion === codexVersion(cwd, env)) {
+    if (await ready(existing.endpoint)) return existing;
+  } else if (existing && isAlive(existing.pid)) {
+    // After a Codex upgrade the old broker may still serve another window.
+    // Connecting, even to probe it, would restart its idle timeout.
+    return null;
+  }
+  if (!start) return null;
 
   // Unix socket paths have a 104-byte limit on macOS, independent of OZ_HOME.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oz-"));

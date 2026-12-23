@@ -1,5 +1,14 @@
+import { truncate } from "../lib/text.mjs";
+
 export function summary(text) {
-  return text.trim().replace(/\s+/g, " ").slice(0, 120);
+  return truncate(text.trim().replace(/\s+/g, " "), 120);
+}
+
+// Records from before the effective fields existed count as unknown.
+function setting(requested, effective) {
+  if (effective == null) return requested ?? "inherited";
+  if (requested === null) return `${effective} (inherited)`;
+  return effective === requested ? effective : `${effective} (requested ${requested})`;
 }
 
 export function sessionRow(job) {
@@ -9,7 +18,9 @@ export function sessionRow(job) {
 
 export function describe(job) {
   const { phase, resumeCommand, mode, network, model, effort, errorMessage, logFile } = job;
-  return { ...sessionRow(job), phase, resumeCommand, mode, network, model, effort, errorMessage, logFile };
+  const { effectiveModel = null, effectiveEffort = null } = job;
+  return { ...sessionRow(job), phase, resumeCommand, mode, network, model, effectiveModel, effort, effectiveEffort,
+    errorMessage, logFile };
 }
 
 export function sessionLine(job) {
@@ -28,7 +39,7 @@ export function render(job) {
   ];
   if (job.failureKind) lines.push(`- Failure: ${job.failureKind}`);
   if (job.errorMessage) lines.push(`- Error: ${job.errorMessage}`);
-  lines.push(`- Mode: ${job.mode} (network: ${job.network}) | Model: ${job.model ?? "inherited"} | Effort: ${job.effort ?? "inherited"}`);
+  lines.push(`- Mode: ${job.mode} (network: ${job.network}) | Model: ${setting(job.model, job.effectiveModel)} | Effort: ${setting(job.effort, job.effectiveEffort)}`);
   if (job.resumeCommand) lines.push(`- Session: ${job.remoteSessionId} (Resume natively: \`${job.resumeCommand}\`)`);
   if (job.touchedFiles.length) lines.push(`- Touched files: ${job.touchedFiles.join(", ")}`);
   for (const denial of job.denials) {

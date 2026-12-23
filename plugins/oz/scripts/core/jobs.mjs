@@ -25,7 +25,8 @@ export function newJob({ hostSessionId, target, jobClass, request, retention, ti
     id, host: process.env.OZ_HOST ?? "cli", hostSessionId, target, jobClass,
     status: "queued", phase: "queued", workspaceRoot, cwd,
     remoteSessionId: null, remoteTurnId: null, resumeCommand: null, ephemeral: Boolean(request.target),
-    mode, network: request.target ? "native" : network, addDirs: request.addDirs ?? [], model, effort, depth, title, summary: title,
+    mode, network: request.target ? "native" : network, addDirs: request.addDirs ?? [], model, effort,
+    effectiveModel: null, effectiveEffort: null, depth, title, summary: title,
     touchedFiles: [], denials: [], pendingQuestions: [], failureKind: null, errorMessage: null,
     request: { ...request, jobId: id, retention }, output: null, pid: process.pid, logFile,
     createdAt: now, updatedAt: now, completedAt: null
@@ -90,6 +91,10 @@ export async function runJob(job, adapter) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   process.on("SIGTERM", abort);
+  // Closing a terminal can deliver SIGHUP twice, from the shell and the kernel.
+  process.on("SIGHUP", abort);
+  // Intercepted once, so a second Ctrl+C still ends a stuck process.
+  process.once("SIGINT", abort);
   const { signal } = controller;
   const { retention, ...request } = job.request;
   /** @type {(() => void) | null} */
@@ -107,11 +112,13 @@ export async function runJob(job, adapter) {
 
   /** @type {import("./contract").AdapterCallbacks} */
   const callbacks = {
-    onRemoteSession({ remoteSessionId, remoteTurnId, network }) {
+    onRemoteSession({ remoteSessionId, remoteTurnId, network, model, effort }) {
       if (!release) lock(remoteSessionId);
       job.remoteSessionId = remoteSessionId;
       job.remoteTurnId = remoteTurnId;
       if (network) job.network = network;
+      if (model !== undefined) job.effectiveModel = model;
+      if (effort !== undefined) job.effectiveEffort = effort;
       job.resumeCommand = job.ephemeral ? null : adapter.formatResumeCommand(remoteSessionId);
       save(job);
     },
@@ -154,7 +161,7 @@ export async function runJob(job, adapter) {
     return finish(job, result.status, result.failureKind, result.errorMessage, result.finalMessage, result.notes);
   } finally {
     release?.();
-    process.off("SIGTERM", abort);
+    for (const name of ["SIGTERM", "SIGINT", "SIGHUP"]) process.off(name, abort);
   }
 }
 
