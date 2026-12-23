@@ -43,7 +43,7 @@
 
 - **Core 引擎（`oz` CLI）**：宿主无关、目标无关的任务调度、可靠的持久化状态、一对多会话映射、低上下文结果渲染、失败分类、委派深度熔断。
 - **Codex Target Adapter（基于 App Server）**：保留并重构现有 JSON-RPC App Server 与 Broker 架构，升级默认 `auto` 审批策略、网络访问控制、`auto_review` 拒绝事件捕获、`ServerRequest` 逐类兜底、外部 Agent 提问透传、失败分类（`codexErrorInfo`）、`native` 原生配置透传、任意 Model ID / Effort 透传、原生 `review` 与对抗式审查，以及 Claude 会话转交（`transfer`）。
-- **Claude Code Plugin 外壳（薄接入层）**：保留 `.claude-plugin` 插件框架，提供 `SessionStart` / `SessionEnd` 生命周期 Hook（多窗口会话自动隔离、`oz` 命令 `PATH` 注入、会话结束时停止本会话运行中任务）、`/oz:*` 斜杠命令集与通用显式委派 `SKILL.md`。
+- **Claude Code Plugin 外壳（薄接入层）**：保留 `.claude-plugin` 插件框架，提供 `SessionStart` / `SessionEnd` 生命周期 Hook（多窗口会话自动隔离、`oz` 命令 `PATH` 注入、用户真正结束会话时停止本会话运行中任务）、`/oz:*` 斜杠命令集与通用显式委派 `SKILL.md`。
 - **完整单测与契约测试**：覆盖权限映射、配置继承、一对多精确续接、续接沿用原权限、拒绝事件解析、`ServerRequest` 逐类兜底、外部 Agent 同步/异步提问、失败分类、并发写状态、会话互斥、Broker 双向断线收尾与深度熔断；测试运行前清理 `OZ_*` / `CLAUDE_*` / `CODEX_COMPANION_*` 环境变量，避免宿主环境泄漏（现有测试在装有该插件的 Claude Code 会话中即因此失败 4 例）。
 
 ### 3.2 预留扩展能力（架构就绪，不在首批实现）
@@ -509,8 +509,8 @@ interface AdapterCallbacks {
   onProgress(event: { message: string; phase?: string | null }): void; // 写日志并更新 phase
   onLog(title: string, body: string): void;                            // 只写日志的完整内容块
   onEvent(event: unknown): void;                                       // 原始协议事件，逐行写入 <job>.events.ndjson
-  onRemoteSession(ids: { remoteSessionId: string; remoteTurnId: string | null; network?: "on" | "off" }): void;
-  // 一旦得知即回报，供会话锁、取消与续接使用；network 为目标侧实际生效的网络（如原生审查沿用线程沙箱），由 Core 写回记录
+  onRemoteSession(session: { remoteSessionId: string; remoteTurnId: string | null /* 及可选字段 */ }): void;
+  // 一旦得知即回报，供会话锁、取消与续接使用；可选字段回报目标侧实际生效的设置，由 Core 写回记录，具体字段以代码和相关 spec 为准
   onDenial(denial: ApprovalDenial): void;
   onQuestion(question: PendingQuestion): void;
 }
