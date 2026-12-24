@@ -13,7 +13,8 @@ import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { isAlive } from "../plugins/oz/scripts/lib/process.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "../plugins/oz/scripts/adapters/codex/app-server.mjs";
 import { ensureBrokerSession, loadBrokerSession, sendBrokerShutdown } from "../plugins/oz/scripts/adapters/codex/broker-lifecycle.mjs";
-import { listJobs, readJob } from "../plugins/oz/scripts/core/store.mjs";
+import { listJobs, readJob, save } from "../plugins/oz/scripts/core/store.mjs";
+import { sessionVariables } from "../plugins/oz/scripts/hosts.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "oz");
 const SCRIPT = path.join(PLUGIN_ROOT, "scripts", "oz.mjs");
@@ -440,11 +441,50 @@ for (const behavior of ["with-subagent", "with-late-subagent-message", "with-sub
 
 test("setup reuses the workspace broker and the broker receives only nested identity", () => {
   const { json, env, state, cwd } = fixture();
-  Object.assign(env, { OZ_HOST: "claude", OZ_HOST_SESSION_ID: "host", OZ_TRANSCRIPT_PATH: "file", OZ_DEPTH: "1" });
+  Object.assign(env, { OZ_HOST: "claude", OZ_HOST_SESSION_ID: "host", OZ_TRANSCRIPT_PATH: "file", OZ_DEPTH: "1",
+    ANTIGRAVITY_ROOT_CONVERSATION_ID: "main", ANTIGRAVITY_CONVERSATION_ID: "child" });
   json(...task, "first");
   assert.deepEqual(state().env, { OZ_DEPTH: "2" });
   json("setup", "--target", "codex", "--cwd", cwd);
   assert.equal(state().appServerStarts, 1);
+});
+
+test("jobs belong to the session of the host that ran oz", () => {
+  const { env, cli, json } = fixture();
+  Object.assign(env, { OZ_HOST: "claude", OZ_HOST_SESSION_ID: "claude-session" });
+  const jobs = [json(...task, "from Claude Code").jobId];
+  for (const session of ["one", "two"]) {
+    env.CODEX_SESSION_ID = session;
+    assert.deepEqual(json("sessions"), []);
+    assert.match(cli(...task, "--resume-last", "go").stderr, /No resumable session/);
+    const { jobId } = json(...task, "from Codex");
+    const { host, hostSessionId } = readJob(jobId);
+    assert.deepEqual([host, hostSessionId], ["codex", session]);
+    assert.deepEqual(json("sessions").map(row => row.jobId), [jobId]);
+    jobs.push(jobId);
+  }
+  assert.deepEqual(json("sessions", "--all").map(row => row.jobId).sort(), jobs.sort());
+});
+
+test("an empty session ID counts as none", () => {
+  const { env, json, cwd } = fixture();
+  Object.assign(env, { OZ_HOST_SESSION_ID: "", CODEX_SESSION_ID: "", ANTIGRAVITY_CONVERSATION_ID: "" });
+  assert.equal(readJob(json(...task, "go").jobId).hostSessionId, null);
+  assert.equal(json("sessions").length, 1);
+  assert.deepEqual(json("sessions", "--cwd", path.dirname(cwd)), []);
+});
+
+test("between agy and Codex started inside each other, cancel and --resume-last spare the outer session", async () => {
+  const { env, cli, json } = fixture("interruptible-slow-task");
+  env.CODEX_SESSION_ID = "outer";
+  const { jobId } = json(...task, "--background", "wait");
+  await waitFor(() => readJob(jobId).remoteTurnId);
+  Object.assign(env, { OZ_HOST: "codex", OZ_HOST_SESSION_ID: "outer", ANTIGRAVITY_CONVERSATION_ID: "inner" });
+  assert.match(cli("cancel").stderr, /No active job/);
+  assert.match(cli(...task, "--resume-last", "go").stderr, /No resumable session/);
+  assert.deepEqual(json("sessions"), []);
+  assert.equal(readJob(jobId).status, "running");
+  assert.equal(json("cancel", jobId).status, "cancelled");
 });
 
 test("background hand-off persists the request and status waits for completion", () => {
@@ -545,7 +585,10 @@ test("repeated SessionStart keeps one oz block and every other line", () => {
   assert.match(source, /OZ_HOST_SESSION_ID='four'/);
   assert.ok(source.startsWith("export BEFORE=1\nexport AFTER=2\n\n# >>> oz >>>\n"));
   if (process.platform !== "win32") {
-    assert.equal(run("bash", ["-c", '. "$0"; echo "$OZ_HOST:$OZ_HOST_SESSION_ID"', file]).stdout, "claude:four\n");
+    const outer = Object.fromEntries(sessionVariables.map(name => [name, "outer"]));
+    const loaded = run("bash", ["-c", '. "$0"; env', file], { env: { ...process.env, ...outer } }).stdout.split("\n");
+    for (const line of ["OZ_HOST=claude", "OZ_HOST_SESSION_ID=four"]) assert.ok(loaded.includes(line), line);
+    assert.deepEqual(loaded.filter(line => sessionVariables.includes(line.split("=")[0])), []);
   }
 });
 
@@ -594,7 +637,7 @@ test("SessionEnd cancels only its jobs and preserves records, resume and the bro
   assert.equal(json("cancel").status, "cancelled");
 });
 
-test("SessionEnd stops unresponsive workers in parallel within the shared hook budget", async t => {
+test("SessionEnd stops unresponsive workers in parallel within the shared hook budget, also on an unknown target", async t => {
   const { cwd, env, json } = fixture();
   const preload = path.join(cwd, "hold.mjs");
   fs.writeFileSync(preload, `
@@ -614,6 +657,7 @@ test("SessionEnd stops unresponsive workers in parallel within the shared hook b
     return job;
   });
   await waitFor(() => jobs.every(job => fs.existsSync(path.join(cwd, String(job.pid)))));
+  save({ ...jobs[0], target: "future" });
   const result = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
     cwd, env, input: JSON.stringify({ session_id: "owned" }), timeout: 1500
   });

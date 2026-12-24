@@ -1,6 +1,6 @@
 # oz-cli
 
-oz lets one coding agent hand work to another: today, Claude Code delegating to Codex or, in preview, to Antigravity (`agy`); later, any direction between the three. The user decides when to delegate. oz carries the request across, keeps each external session addressable so it can be resumed precisely, and brings back a compact result.
+oz lets one coding agent hand work to another: today, Claude Code, Codex and Antigravity (`agy`) delegating to Codex or, in preview, to `agy`; later, any direction between the three. The user decides when to delegate. oz carries the request across, keeps each external session addressable so it can be resumed precisely, and brings back a compact result.
 
 ## Where the repository stands
 
@@ -36,7 +36,7 @@ PRD §2 states the principles. This section says what they mean for code, becaus
 
 **The main agent's context is the scarce resource.** Results carry the conclusion, touched files, denials, pending questions, the failure kind and the IDs needed to resume. Full event streams and command output go to log files the main agent can open when it needs them.
 
-**A core that names no host or target.** Codex specifics belong in the Codex adapter and Claude Code specifics in the plugin shell. Outside the adapter, use the generic fields (`remoteSessionId`, not `threadId`) so a new adapter needs no target-specific code in the core. A capability that only some targets have becomes a general field of the adapter contract, as `unsupportedModes` did.
+**A core that names no host or target.** Codex specifics belong in the Codex adapter, Claude Code specifics in the plugin shell, and what the entry point must know about the other hosts in `scripts/hosts.mjs`. Outside the adapter, use the generic fields (`remoteSessionId`, not `threadId`) so a new adapter needs no target-specific code in the core. A capability that only some targets have becomes a general field of the adapter contract, as `unsupportedModes` did.
 
 ## Facts about Codex
 
@@ -48,7 +48,7 @@ Ask the user before running the real Codex CLI or app-server against a model. A 
 
 `npm test` runs the suite and `npm run build` type-checks; CI runs both on Node 22 (`.github/workflows/pull-request-ci.yml`). The build needs the `codex` CLI on `PATH`.
 
-The version number appears in four manifests: `package.json`, `package-lock.json`, the plugin's `.claude-plugin/plugin.json` and the root `.claude-plugin/marketplace.json`. Change it with `npm run bump-version -- <version>` so they stay in step; `npm run check-version` verifies them.
+The version number appears in six manifests: `package.json`, `package-lock.json`, the root `.claude-plugin/marketplace.json`, and one `plugin.json` per host in the plugin's `.claude-plugin/`, `.antigravity-plugin/` and `.codex-plugin/`. Change it with `npm run bump-version -- <version>` so they stay in step; `npm run check-version` verifies them.
 
 ## Runtime constraints
 

@@ -1,6 +1,6 @@
 # Spec：Core 与宿主接入
 
-> 状态：现状文档，随 `scripts/core/`、`session-lifecycle-hook.mjs` 更新
+> 状态：现状文档，随 `scripts/core/`、`hosts.mjs`、`session-lifecycle-hook.mjs` 更新
 
 本文写跨文件的机制和理由。任务记录的字段和 Adapter 接口以 [`contract.d.ts`](../../plugins/oz/scripts/core/contract.d.ts) 为准，配置优先级和存储路径见 [README](../../README.md#configuration-and-state)。
 
@@ -18,7 +18,25 @@
 
 每个任务一个 JSON 文件，写入临时文件后以 rename 替换，列表靠扫描目录得到。不设集中索引，因为并行任务读改写同一个索引会互相覆盖，读到半写的索引还会丢失全部记录。
 
-记录全局存放，默认按宿主会话过滤。没有宿主会话时（普通终端，或外部 Agent 内的嵌套调用），只看同一工作区里同样没有宿主会话的任务。
+记录全局存放，默认按宿主会话过滤。没有宿主会话时（如普通终端），只看同一工作区里同样没有宿主会话的任务。
+
+### 状态目录不可写
+
+除帮助外，每个命令先在状态目录里写入并删除一个临时文件，失败时给出目录和系统错误码，并提示可能是终端沙箱所致。沙箱可能让目录不可见，只靠读取会得到“没有任务”；`fs.access` 在 Windows 上又不看 ACL。
+
+目录在沙箱内可写时检查会通过。但沙箱内看不到外面的进程，运行中的任务会被标为 `orphaned`，仍在使用的会话锁会被回收，两个进程就能同时驱动一个会话。oz 不检测这种情况，由 README 提醒用户不要这样设置。
+
+### 不同版本共用状态
+
+每个宿主有自己的插件副本，版本可能不同，却共用任务记录、锁和 Codex Broker。已发布的旧版本不会检查新增的版本字段，兼容只能由新版本保证：
+
+| 共用的内容 | 约束 |
+|---|---|
+| 任务记录 | 只增加字段，不改变已有字段的含义和任务 ID 的格式 |
+| 锁文件 | 内容始终是纯数字 PID。旧版本读到其他内容会当作失效的锁回收 |
+| Broker | 见 [Codex Adapter spec](codex-adapter.md) 第 5 节 |
+
+较新的版本可能支持本版本没有的目标。`oz cancel` 和 `SessionEnd` 遇到这样的任务时，仍结束所属进程并写入 `cancelled`，只跳过 Adapter 的兜底。
 
 ## 3. 单写者与取消
 
@@ -37,6 +55,15 @@
 
 ## 5. 宿主接入
 
-- `SessionStart` 向会话环境写入 `OZ_HOST`、`OZ_HOST_SESSION_ID`、`OZ_TRANSCRIPT_PATH`，并把插件的 `bin` 加入 `PATH`，这样 Skill 不必写死插件路径。
-- `SessionEnd` 按第 3 节的方式取消本会话未结束的任务。哪些原因不触发取消，见[修复 spec](codex-delegation-fixes.md) 的 F2。
-- 启动外部 Agent 时从环境中移除上述三个变量，只传 `OZ_DEPTH`。否则外部 Agent 再调用 `oz` 时，任务会记到上层会话名下，还可能被 `--resume-last` 选中。目标使用共享进程时，由 Adapter 保证深度按任务传入。
+Core 只从 `OZ_HOST`、`OZ_HOST_SESSION_ID` 和 `OZ_TRANSCRIPT_PATH` 读取宿主身份，由宿主接入写入：
+
+- **Claude Code**：`SessionStart` Hook 把它们写入会话环境，并把插件的 `bin` 加入 `PATH`，这样 Skill 不必写死插件路径。
+- **`agy` 和 Codex**：它们的 CLI 为每条命令设置自己的会话变量，所以不需要 Hook。入口 `oz.mjs` 在调用 Core 之前由 `hosts.mjs` 换成上述变量，并从环境中删除原生变量。优先取主会话的 ID，子 Agent 启动的任务才会出现在主会话的列表里。
+- **宿主互相嵌套**：在一个宿主的命令行里手动启动另一个时，两层变量会同时存在。原生变量优先于继承来的 `OZ_*`，`SessionStart` 则 `unset` 继承来的原生变量，所以涉及 Claude Code 的组合都归属正确。`agy` 与 Codex 互相启动时无法区分内外，按没有宿主会话处理：选到外层，不带 ID 的 `oz cancel` 就会取消外层会话的任务。
+
+会话结束：
+
+- **Claude Code**：`SessionEnd` 按第 3 节的方式取消本会话未结束的任务。哪些原因不触发取消，见[修复 spec](codex-delegation-fixes.md) 的 F2。
+- **`agy` 和 Codex**：没有可用的结束事件，前台任务随宿主退出而结束，`--background` 的任务继续运行。Codex 连接常驻的 daemon 时，前台任务也继续运行。原因见[宿主 spec](agy-codex-hosts.md) 的 H1。
+
+启动外部 Agent 时，它的环境中没有上述三个变量，也没有上层的原生变量，只有 `OZ_DEPTH`。否则外部 Agent 再调用 `oz` 时，任务会记到上层会话名下，还可能被 `--resume-last` 选中。外部 Agent 的 CLI 会设置自己的会话变量，它再委派的任务归入它自己的会话。目标使用共享进程时，由 Adapter 保证深度按任务传入。

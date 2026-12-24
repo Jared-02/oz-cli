@@ -39,8 +39,8 @@ const TARGETS = [
       }
     ]
   },
-  {
-    file: "plugins/oz/.claude-plugin/plugin.json",
+  ...[".claude-plugin", ".antigravity-plugin", ".codex-plugin"].map((dir) => ({
+    file: `plugins/oz/${dir}/plugin.json`,
     values: [
       {
         label: "version",
@@ -50,7 +50,7 @@ const TARGETS = [
         }
       }
     ]
-  },
+  })),
   {
     file: ".claude-plugin/marketplace.json",
     values: [

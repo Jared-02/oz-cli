@@ -8,7 +8,7 @@ import { collectReviewContext, resolveReviewTarget } from "../lib/git.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "../lib/prompts.mjs";
 import { resolveWorkspaceRoot } from "../lib/workspace.mjs";
 import { configFor, settings } from "./config.mjs";
-import { active, eventsFile, inScope, JOB_ID, listJobs, readJob } from "./store.mjs";
+import { active, checkHome, eventsFile, inScope, JOB_ID, listJobs, readJob } from "./store.mjs";
 import { background, cancel, checkOrphan, newJob, runJob } from "./jobs.mjs";
 import { describe, render, sessionLine, sessionRow, statusLine, summary } from "./render.mjs";
 
@@ -126,7 +126,8 @@ export async function main([command, ...args], registry) {
     repeatable: command === "run" ? ["add-dir"] : [],
     booleanOptions: ["json", ...flags]
   });
-  const hostSessionId = options["host-session"] ?? process.env.OZ_HOST_SESSION_ID ?? null;
+  checkHome();
+  const hostSessionId = options["host-session"] ?? (process.env.OZ_HOST_SESSION_ID || null);
   let cwd = path.resolve(options.cwd ?? ".");
   let workspaceRoot = resolveWorkspaceRoot(cwd);
   const scope = job => inScope(job, hostSessionId, workspaceRoot);
@@ -199,6 +200,8 @@ export async function main([command, ...args], registry) {
   }
 
   if (target) find(target);
+  // Undefined when another host's newer oz started the job on a target unknown here.
+  const adapterOf = job => registry.find(entry => entry.id === job.target);
   const [id] = positionals;
   if (!id || command === "sessions") {
     if (options.wait) throw new Error("--wait requires a job ID.");
@@ -215,10 +218,10 @@ export async function main([command, ...args], registry) {
     const job = command === "cancel" ? jobs.find(active) : jobs.map(checkOrphan).find(job => !active(job));
     if (!job) throw new Error(`No ${command === "cancel" ? "active" : "finished"} job in this session.`);
     if (command === "cancel" && jobs.filter(active).length > 1) throw new Error("Multiple jobs are active. Specify a job ID.");
-    return output(command === "cancel" ? await cancel(job, find(job.target)) : job, options.verbose);
+    return output(command === "cancel" ? await cancel(job, adapterOf(job)) : job, options.verbose);
   }
   let job = readJob(id);
-  if (command === "cancel") return output(await cancel(job, find(job.target)));
+  if (command === "cancel") return output(await cancel(job, adapterOf(job)));
   job = checkOrphan(job);
   if (options.wait) {
     const deadline = Date.now() + Number(options["timeout-ms"] ?? 240000);

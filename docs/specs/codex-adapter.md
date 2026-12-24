@@ -17,7 +17,7 @@
 - **`auto`**：网络和可写目录在线程配置、`turn/start.sandboxPolicy` 两处都能设置，oz 用后者。`sandboxPolicy` 会整体替换用户配置，所以要先用 `config/read` 取出已有的 `writable_roots` 再合并。
 - **`readonly`**：网络只能由 `turn/start.sandboxPolicy` 设置，线程配置没有对应项。只读沙箱也没有可写目录的概念。
 - **`native`**：权限字段全部传 `null`。用户另外传了 `--network` 或 `--add-dir` 时写入线程配置，只在用户配置的沙箱是 `workspace-write` 时起作用。
-- **继承**：`<repo>/.codex/config.toml` 只在用户信任该项目时由 Codex 加载。
+- **继承**：`<repo>/.codex/config.toml` 只在用户信任该项目时由 Codex 加载。实测 oz 以 `auto` 在一个新仓库里委派后，Codex 0.180.0 自己把该仓库以 `trusted` 写入 `~/.codex/config.toml`，此后就会加载仓库里的配置。`readonly` 没有单独验证。
 - **原生审查**：`review/start` 不接受沙箱参数，网络沿用线程沙箱，默认关闭，联网请求由 auto reviewer 判断。oz 为它建立临时线程，因此不能续接。
 
 实测中 auto reviewer 相当保守：任务上下文表明只读时，写操作不会被放行。
@@ -55,6 +55,7 @@ Codex 有两条提问通道：
 - **客户端断开**：Broker 中断它的轮次，拒绝它未答复的请求，并丢弃后续事件。否则 Codex 会在无人跟踪时继续改文件。
 - **app-server 退出**：直连和 Broker 两条路径都立即以 `runtime_exited` 结束任务。
 - **退出**：没有连接和轮次达到 5 分钟后自行退出（`OZ_BROKER_IDLE_MS`）。宿主会话结束时不关闭它，它可能正服务同一仓库的另一个窗口。
+- **版本**：不同宿主里的 oz 版本可能不同，却共用同一个 Broker。协议变更不兼容时，更换会话文件的名称，新旧版本就不会互相连接。
 - 线程退订和 Codex 升级后的处理见[修复 spec](codex-delegation-fixes.md) 的 F7、F8。
 
 直连时如果 oz 被强制结束，app-server 通常因标准输入关闭而退出，但不保证立即退出。

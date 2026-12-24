@@ -6,7 +6,7 @@ import process from "node:process";
 import { spawnSync } from "node:child_process";
 
 for (const key of Object.keys(process.env)) {
-  if (/^(?:OZ|CLAUDE|CODEX_COMPANION)_/i.test(key)) {
+  if (/^(?:OZ|CLAUDE|ANTIGRAVITY|CODEX_(?:COMPANION|SESSION|THREAD))_/i.test(key)) {
     delete process.env[key];
   }
 }

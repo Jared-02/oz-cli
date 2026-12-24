@@ -62,6 +62,46 @@ test("global storage honors OZ_HOME and the platform data directory", () => {
   assert.equal(home(), path.join(root, "oz"));
 });
 
+for (const [state, block, skip] of [
+  ["cannot be created", dir => {
+    fs.writeFileSync(dir, "");
+    return path.join(dir, "oz");
+  }, false],
+  // Neither root nor Windows heeds the permission bits.
+  ["is read-only", dir => {
+    fs.mkdirSync(dir, { mode: 0o500 });
+    return dir;
+  }, process.platform === "win32" || process.getuid() === 0]
+]) {
+  test(`every command stops with the path and cause when the state directory ${state}`, { skip }, async () => {
+    const dir = process.env.OZ_HOME = block(path.join(makeTempDir(), "state"));
+    const adapter = new Proxy({ id: "stub" }, { get(target, key) {
+      if (key in target) return target[key];
+      throw new Error("adapter was used");
+    } });
+    const id = "job-12345678";
+    for (const args of [
+      [...run, "go"], [...run, "--background", "go"], [...run, "--resume-last", "go"],
+      ["review", "--target", "stub", "--adversarial"], ["sessions"], ["status"], ["status", id, "--wait"],
+      ["result", id], ["cancel"], ["cancel", id], ["setup"], ["transfer", "--target", "stub", "--source", "file"]
+    ]) {
+      await assert.rejects(main([...args, "--cwd", cwd], [adapter]), error => {
+        assert.ok(error.message.includes(dir), error.message);
+        assert.match(error.message, /\(E[A-Z]+\).*sandbox/);
+        return true;
+      }, args.join(" "));
+    }
+    assert.match((await main(["--help"], [])).text, /oz run/);
+    assert.deepEqual(listJobs(), []);
+  });
+}
+
+test("a command leaves nothing but the state directory behind when there is no job", async () => {
+  const dir = process.env.OZ_HOME = path.join(makeTempDir(), "new", "state");
+  assert.deepEqual((await cli("sessions")).data, []);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
 test("five concurrent CLI processes keep five complete records and logs", async t => {
   const children = await contenders(t, ...Array.from({ length: 5 }, () => [...run, "overlap"]));
   for (const { done } of children) {
@@ -199,6 +239,22 @@ test("a job whose adapter has no cancel fallback is still cancelled after its ow
   const { cancel: _, ...adapter } = stub;
   assert.equal((await cancel(job, adapter)).status, "cancelled");
   assert.equal(readJob(job.id).status, "cancelled");
+});
+
+test("oz cancel stops a job on a target this version does not know", async t => {
+  for (const [args, orphan] of [[id => [id], false], [id => [id], true], [() => [], false]]) {
+    const [{ child, done }] = await contenders(t, [...run, "hold"]);
+    const job = await running();
+    if (orphan) {
+      child.kill("SIGKILL");
+      await done;
+    }
+    const { data } = await main(["cancel", ...args(job.id), "--cwd", cwd], []);
+    await done;
+    assert.equal(data.jobId, job.id);
+    assert.equal(readJob(job.id).status, "cancelled");
+    assert.doesNotMatch(fs.readFileSync(job.logFile, "utf8"), /fallback called/);
+  }
 });
 
 test("repeated SIGHUP is survived and a second SIGINT ends a stuck owner", { skip: process.platform === "win32" }, async t => {

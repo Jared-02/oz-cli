@@ -174,6 +174,7 @@ async function waitForExit(pid, timeout) {
   return !isAlive(pid);
 }
 
+/** Without an adapter for the job's target, only its fallback is skipped. */
 export async function cancel(job, adapter, timeout = 3000) {
   const release = tryLock(job.id);
   if (!release) throw new Error(`Job ${job.id} is already being stopped.`);
@@ -198,7 +199,7 @@ export async function cancel(job, adapter, timeout = 3000) {
       job = readJob(job.id);
       if (active(job) && job.pid === pid) {
         const result = finish({ ...job }, "cancelled");
-        const fallback = await adapter.cancel?.(job);
+        const fallback = await adapter?.cancel?.(job);
         if (fallback && fs.existsSync(job.logFile)) log(job, fallback.detail);
         return result;
       }

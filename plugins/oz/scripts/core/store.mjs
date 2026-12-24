@@ -13,6 +13,27 @@ export function home() {
   return path.resolve(base, "oz");
 }
 
+/**
+ * Writes a file because nothing less shows whether oz can work here. A sandbox may
+ * hide the directory, which then reads as no jobs, and fs.access ignores Windows ACLs.
+ */
+export function checkHome() {
+  const dir = home();
+  const probe = path.join(dir, randomUUID() + ".tmp");
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      // A full disk still takes an empty file.
+      fs.writeFileSync(probe, "oz", { flag: "wx", mode: 0o600 });
+    } finally {
+      fs.rmSync(probe, { force: true });
+    }
+  } catch (error) {
+    throw new Error(`Cannot write to the oz state directory ${dir} (${error.code}). ` +
+      "If this command ran in a terminal sandbox, retry it outside the sandbox.", { cause: error });
+  }
+}
+
 export function atomicWrite(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = file + "." + randomUUID() + ".tmp";
