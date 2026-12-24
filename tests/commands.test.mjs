@@ -36,11 +36,12 @@ test("only the nine oz commands are exposed", () => {
 });
 
 for (const [name, invocation] of Object.entries(commands)) {
-  test("/oz:" + name + " requires user invocation and grants only the oz entry point", () => {
+  test("/oz:" + name + " requires user invocation and grants only the oz entry point and the notes it points to", () => {
     const { fields, body } = prompt("commands/" + name + ".md");
     assert.equal(fields["disable-model-invocation"], "true");
     assert.ok(fields["argument-hint"]);
-    assert.equal(fields["allowed-tools"], "Bash(" + entry + " *)");
+    const notes = body.includes("`references/`") ? ", Read(/${CLAUDE_PLUGIN_ROOT}/skills/oz/references/*)" : "";
+    assert.equal(fields["allowed-tools"], "Bash(" + entry + " *)" + notes);
     assert.ok(body.includes(entry + " " + invocation));
     assert.match(body, /\$ARGUMENTS\b/);
     assert.doesNotMatch(body, /!`/);
@@ -53,7 +54,8 @@ test("oz skill is host-neutral, hidden from the menu and fits the skill listing"
   const { fields, body } = prompt("skills/oz/SKILL.md");
   assert.equal(fields.name, "oz");
   assert.equal(fields["user-invocable"], "false");
-  assert.equal(fields["allowed-tools"], "Bash(oz *)");
+  // Claude Code asks before it reads files next to an installed skill.
+  assert.equal(fields["allowed-tools"], "Bash(oz *), Read(/${CLAUDE_SKILL_DIR}/references/*)");
   assert.ok(fields.description);
   assert.ok((fields.description + (fields.when_to_use ?? "")).length <= 1536);
   for (const pattern of [/\/oz:/, hostVariable]) assert.doesNotMatch(fields.description + body, pattern);

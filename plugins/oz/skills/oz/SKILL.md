@@ -2,7 +2,7 @@
 name: oz
 description: 'Hands a task to an external coding agent (Codex, or Antigravity through its agy CLI) or a code review to Codex through the oz CLI, and tracks jobs, retrieves results and resumes sessions. Use only when the user runs an oz command or explicitly asks to use Codex, Antigravity, agy or oz, as in "have Codex fix the login bug" or "让 agy 查一下这个报错". Each delegation spends the user''s own Codex or Antigravity quota.'
 user-invocable: false
-allowed-tools: Bash(oz *)
+allowed-tools: Bash(oz *), Read(/${CLAUDE_SKILL_DIR}/references/*)
 ---
 
 # Delegating with oz
