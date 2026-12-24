@@ -61,6 +61,15 @@ test("only SessionStart and SessionEnd are registered", () => {
   assert.ok(hooks.SessionEnd.every(group => group.hooks.every(hook => !("timeout" in hook))));
 });
 
+test("each host has a manifest of the same plugin and Codex loads no hooks", () => {
+  const [claude, agy, codex] = [".claude-plugin", ".antigravity-plugin", ".codex-plugin"].map(dir =>
+    JSON.parse(fs.readFileSync(path.join(plugin, dir, "plugin.json"), "utf8")));
+  assert.equal(claude.name, "oz");
+  assert.deepEqual(agy, claude);
+  // Without an empty hooks object Codex would load Claude Code's hooks/hooks.json.
+  assert.deepEqual(codex, { ...claude, hooks: {} });
+});
+
 test("README names every oz command", () => {
   const readme = fs.readFileSync(path.join(root, "README.md"), "utf8");
   for (const name of Object.keys(commands)) assert.ok(readme.includes("/oz:" + name), name);

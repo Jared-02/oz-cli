@@ -9,6 +9,7 @@ import { makeTempDir, run } from "./helpers.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "scripts", "bump-version.mjs");
+const PLUGIN_MANIFESTS = [".claude-plugin", ".antigravity-plugin", ".codex-plugin"];
 
 function writeJson(filePath, json) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -37,10 +38,12 @@ function makeVersionFixture() {
       }
     }
   });
-  writeJson(path.join(root, "plugins", "oz", ".claude-plugin", "plugin.json"), {
-    name: "oz",
-    version: "1.0.2"
-  });
+  for (const dir of PLUGIN_MANIFESTS) {
+    writeJson(path.join(root, "plugins", "oz", dir, "plugin.json"), {
+      name: "oz",
+      version: "1.0.2"
+    });
+  }
   writeJson(path.join(root, ".claude-plugin", "marketplace.json"), {
     metadata: {
       version: "1.0.2"
@@ -67,7 +70,9 @@ test("bump-version updates every release manifest", () => {
   assert.equal(readJson(path.join(root, "package.json")).version, "1.2.3");
   assert.equal(readJson(path.join(root, "package-lock.json")).version, "1.2.3");
   assert.equal(readJson(path.join(root, "package-lock.json")).packages[""].version, "1.2.3");
-  assert.equal(readJson(path.join(root, "plugins", "oz", ".claude-plugin", "plugin.json")).version, "1.2.3");
+  for (const dir of PLUGIN_MANIFESTS) {
+    assert.equal(readJson(path.join(root, "plugins", "oz", dir, "plugin.json")).version, "1.2.3");
+  }
   assert.equal(readJson(path.join(root, ".claude-plugin", "marketplace.json")).metadata.version, "1.2.3");
   assert.equal(readJson(path.join(root, ".claude-plugin", "marketplace.json")).plugins[0].version, "1.2.3");
 });
@@ -84,6 +89,8 @@ test("bump-version check mode reports stale metadata", () => {
   });
 
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /plugins\/oz\/\.claude-plugin\/plugin\.json version/);
+  for (const dir of PLUGIN_MANIFESTS) {
+    assert.ok(result.stderr.includes(`plugins/oz/${dir}/plugin.json version`), dir);
+  }
   assert.match(result.stderr, /\.claude-plugin\/marketplace\.json metadata\.version/);
 });
