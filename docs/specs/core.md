@@ -64,6 +64,6 @@ Core 只从 `OZ_HOST`、`OZ_HOST_SESSION_ID` 和 `OZ_TRANSCRIPT_PATH` 读取宿�
 会话结束：
 
 - **Claude Code**：`SessionEnd` 按第 3 节的方式取消本会话未结束的任务。哪些原因不触发取消，见[修复 spec](codex-delegation-fixes.md) 的 F2。
-- **`agy` 和 Codex**：没有可用的结束事件，前台任务随宿主退出而结束，`--background` 的任务继续运行。原因见[宿主 spec](agy-codex-hosts.md) 的 H1。
+- **`agy` 和 Codex**：没有可用的结束事件，前台任务随宿主退出而结束，`--background` 的任务继续运行。Codex 连接常驻的 daemon 时，前台任务也继续运行。原因见[宿主 spec](agy-codex-hosts.md) 的 H1。
 
 启动外部 Agent 时，它的环境中没有上述三个变量，也没有上层的原生变量，只有 `OZ_DEPTH`。否则外部 Agent 再调用 `oz` 时，任务会记到上层会话名下，还可能被 `--resume-last` 选中。外部 Agent 的 CLI 会设置自己的会话变量，它再委派的任务归入它自己的会话。目标使用共享进程时，由 Adapter 保证深度按任务传入。

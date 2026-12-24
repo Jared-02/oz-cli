@@ -40,7 +40,8 @@
 | 命令环境中有会话 ID。子 Agent 中 `ANTIGRAVITY_ROOT_CONVERSATION_ID` 和 `CODEX_SESSION_ID` 仍是主会话，`ANTIGRAVITY_CONVERSATION_ID` 和 `CODEX_THREAD_ID` 是子会话 | 实测 |
 | 外部 `agy`（`agy acp`）会设置自己的会话变量，同时继承上层的 `CODEX_*` | 实测 |
 | 沙箱内 oz 无法工作：状态目录不可写（`agy` 中不可见，新建目录返回 `EROFS`）、不能联网、看不到沙箱外的进程。Codex 沙箱还禁止监听 Unix socket | 实测，Codex 为本地 |
-| 主 Agent 运行命令时退出宿主 CLI，命令立即被结束，收不到 `SIGTERM`、`SIGHUP` 或 `SIGINT`。以 `detached` 启动的进程继续运行，`--background` 的 worker 和 Broker 都这样启动 | 实测，用替身命令 |
+| 主 Agent 运行命令时退出宿主 CLI（Codex 未连接 daemon），命令立即被结束，收不到 `SIGTERM`、`SIGHUP` 或 `SIGINT`。以 `detached` 启动的进程继续运行，`--background` 的 worker 和 Broker 都这样启动 | 实测，用替身命令 |
+| Codex 的 TUI 连接常驻的 app-server daemon 时，命令由 daemon 启动。退出 TUI 后，这一轮和其中的 oz 继续运行到完成。daemon 在运行时默认连接它，带 `-c` 启动时没有连接 | 实测，Codex 0.180.0 |
 | 按完整路径写的放行规则在两个宿主中生效，允许附加参数。命令带前导环境变量、`&&` 或 `$(…)` 时不匹配，仍需审批 | 实测 |
 | 一个目录可以同时放三份清单。有原生清单时 `agy` 不再转换 Claude Code 的命令 | 本地 |
 | Codex 清单中 `"hooks": {}` 使默认的 `hooks/hooks.json` 不加载，`[]` 不起作用 | 本地 |
@@ -97,7 +98,7 @@
   Claude Code 读取这些文件需要授权，所以 `SKILL.md` 和指向它们的命令在 `allowed-tools` 中放行 `references/`。其他宿主不使用这个字段。
 
   [`agy` 修复 spec](agy-fixes.md) 曾因为要多读一个文件而决定不拆，当时只有一个宿主和两个目标。现在有三个宿主，下一批还会增加目标，不拆则每个会话都要带上无关宿主和目标的说明。
-- **长任务**（写入宿主文件）：`agy` 和 Codex 都能等待长命令，正常运行即可。退出宿主会中断任务，之后显示为 `failed`（`orphaned`），会话仍可续接。`--background` 的任务在退出后继续运行，直到完成或被 `oz cancel` 取消。
+- **长任务**（写入宿主文件）：`agy` 和 Codex 都能等待长命令，正常运行即可。退出宿主会中断任务，之后显示为 `failed`（`orphaned`），会话仍可续接；Codex 连接 daemon 时例外，任务继续运行。`--background` 的任务在退出后继续运行，直到完成或被 `oz cancel` 取消。
 
 ### H5 放行规则
 
@@ -178,7 +179,7 @@ codex plugin add oz@oz
 
 1. 两个方向各委派一次小修改并续接一次。
 2. 子 Agent 启动的任务出现在主会话的 `oz sessions` 中。
-3. 任务运行中退出宿主：外部 Agent 停止工作，任务显示为 `orphaned`，之后可以续接。Codex 作为目标时，已启动的终端命令会继续到结束，见 [Codex Adapter spec](codex-adapter.md) 第 1 节。
+3. 任务运行中退出宿主：外部 Agent 停止工作，任务显示为 `orphaned`，之后可以续接。Codex 作为宿主并连接 daemon 时不适用，见第 3 节。Codex 作为目标时，已启动的终端命令会继续到结束，见 [Codex Adapter spec](codex-adapter.md) 第 1 节。
 4. 手动审批下加入 `oz setup` 打印的规则：四个子命令不再询问，`oz run` 仍询问，仓库里的 `./oz status` 仍询问。
 5. 从 0.2.1 升级：`agy` 中转换出的旧命令消失，Codex 不再加载 Claude Code 的 Hook。已在隔离的主目录中完成，见第 3 节。
 6. 在三个宿主中读取 `references/` 下的文件，不需要额外授权。Claude Code 起初需要，加上 H4 的 `allowed-tools` 后不再需要，拆分保留。
@@ -186,6 +187,5 @@ codex plugin add oz@oz
 ## 7. 未决
 
 - macOS 和原生 Windows 未验证。
-- Codex 的 TUI 连接常驻的 app-server daemon 时，退出 TUI 是否结束正在运行的 oz。以上实测中 oz 都直接运行在 TUI 进程下。
 - 在 Codex 中只点名 `agy` 时，主 Agent 会绕过 oz（第 3 节）。README 建议同时提到 oz，没有更好的办法之前先这样处理。
 - `agy` 的安装路径含空格时，打印的规则能否匹配。官方文档只说明按词匹配，没有说明规则中如何引用。不匹配时仍会询问用户。
