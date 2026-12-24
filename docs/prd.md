@@ -31,14 +31,14 @@ oz 是外部 Agent 的委派执行与会话管理层。主 Agent 负责规划、
 - **Core CLI（`oz`）**：委派、代码审查、会话列表、状态、结果、取消、环境检查和会话转交。
 - **Codex**：任务、原生审查、对抗式审查，以及把 Claude Code 会话转交为 Codex 会话。
 - **`agy`（预览）**：任务。限制见 [`agy` spec](specs/agy-adapter.md)。
-- **Claude Code 插件**：`/oz:*` 命令、通用 Skill，以及管理会话开始和结束的 Hook。
+- **Claude Code 宿主**：`/oz:*` 命令、通用 Skill，以及管理会话开始和结束的 Hook。
+- **`agy` 和 Codex 宿主**（仅 CLI）：通用 Skill。
 
 ### 3.2 后续方向
 
 | 条目 | 说明 |
 |---|---|
 | 更多目标 | Claude Code；从用户目录加载的外部 Adapter |
-| 更多宿主 | Codex 和 `agy` 通过通用 Skill 调用 oz |
 | Token 用量 | 显示目标报告的用量 |
 | 改动文件补全 | 补上外部 Agent 通过 shell 命令修改的文件 |
 | 日志清理 | 按时间和容量清理 |
