@@ -59,7 +59,7 @@ codex plugin add oz@oz
 
 ### Using oz from agy and Codex
 
-There are no `/oz:*` commands here. Ask in plain words, as in “have Codex fix the login bug” or “run oz setup”. This was verified with the `agy` 1.6.3 and Codex 0.179.0 CLIs on Linux (WSL2). The desktop apps and IDE extensions are untested.
+There are no `/oz:*` commands here. Ask in plain words, as in “have Codex fix the login bug”. In Codex, mention oz as well, as in “use oz to have agy fix the login bug”: Codex shows its agent the names of installed skills without their descriptions, so `agy` alone may not lead it to oz. This was verified with the `agy` 1.6.3 and Codex 0.179.0 CLIs on Linux (WSL2). The desktop apps and IDE extensions are untested.
 
 oz runs outside the host's terminal sandbox, because it needs the network, the target's login and its own job records. With automatic approval you should not be asked. If you approve commands by hand, you are asked for every oz call. To allow the calls that only look at jobs or stop them, have the agent run `oz setup` and add the rule it prints:
 
@@ -69,7 +69,7 @@ oz runs outside the host's terminal sandbox, because it needs the network, the t
 - Native Windows gets no rule. There `oz.cmd` could start a `node.cmd` from the workspace.
 - Allowing `oz run` as well is up to you, but a rule sees only the start of a command. It cannot exclude `--mode full`, `--cwd` or `--add-dir`, so it lets the host's agent start another agent without any sandbox and without asking you.
 
-Exiting `agy` or Codex ends the oz commands it is running. Their jobs show as `failed` (`orphaned`) and their sessions can be resumed. Jobs started with `--background` keep running until they finish or you cancel them.
+Exiting `agy` or Codex ends the oz commands it is running. Their jobs show as `failed` (`orphaned`), and a session that had already started can be resumed. Jobs started with `--background` keep running until they finish or you cancel them.
 
 ## Commands
 

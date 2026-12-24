@@ -22,8 +22,12 @@ export function checkHome() {
   const probe = path.join(dir, randomUUID() + ".tmp");
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(probe, "", { flag: "wx", mode: 0o600 });
-    fs.unlinkSync(probe);
+    try {
+      // A full disk still takes an empty file.
+      fs.writeFileSync(probe, "oz", { flag: "wx", mode: 0o600 });
+    } finally {
+      fs.rmSync(probe, { force: true });
+    }
   } catch (error) {
     throw new Error(`Cannot write to the oz state directory ${dir} (${error.code}). ` +
       "If this command ran in a terminal sandbox, retry it outside the sandbox.", { cause: error });

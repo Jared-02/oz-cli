@@ -96,6 +96,12 @@ for (const [state, block, skip] of [
   });
 }
 
+test("a command leaves nothing but the state directory behind when there is no job", async () => {
+  const dir = process.env.OZ_HOME = path.join(makeTempDir(), "new", "state");
+  assert.deepEqual((await cli("sessions")).data, []);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
 test("five concurrent CLI processes keep five complete records and logs", async t => {
   const children = await contenders(t, ...Array.from({ length: 5 }, () => [...run, "overlap"]));
   for (const { done } of children) {

@@ -18,16 +18,16 @@ The commands below are written as `oz`. What to type depends on the host, which 
 
 Run every oz command outside the host's terminal sandbox, including `sessions` and `status`. oz needs the network, the target's login, the job records in the user's home directory and a view of the processes that own the jobs, and a sandbox withholds these. Whether to allow it is up to the host and the user.
 
-Before the first delegation in a session, read two files next to this one:
+What differs by host and by target is in files next to this one:
 
-- `references/host-<host>.md`, with `claude`, `agy` or `codex` as the host: how long runs and the end of a session behave.
-- `references/target-<target>.md` for the agent the user named, `codex` or `agy`: which modes and reviews it supports, and how it treats the network, denials and approvals.
+- `references/host-<host>.md`, with `claude`, `agy` or `codex` as the host: how long runs and the end of a session behave. Read yours before the first delegation in a session.
+- `references/target-<target>.md`, with `codex` or `agy` as the target: which modes and reviews it supports, and how it treats the network, denials and approvals. Read it before the first delegation to that target.
 
 ## Tasks and reviews
 
-`oz run --target <name> [flags] [prompt]` starts a task with the agent the user named. It gets the prompt and the repository. It cannot see this conversation, so include any context it needs in the prompt. Quote the prompt as one literal argument, or use `--prompt-file <path>` for long prompts.
+`oz run --target <name> [flags] -- <prompt>` starts a task with the agent the user named. It gets the prompt and the repository. It cannot see this conversation, so include any context it needs in the prompt. Quote the prompt as one literal argument after `--`, or use `--prompt-file <path>` for long prompts.
 
-`oz review --target <name> [flags] [focus text]` requests a review from a target that supports them. The default scope covers uncommitted changes if present, otherwise the branch diff. `--scope working-tree`, `--scope branch` or `--base <ref>` selects the comparison. `--adversarial` runs a separate critique as a resumable task. Reviews support `readonly` (default) and `native`.
+`oz review --target <name> [flags] -- [focus text]` requests a review from a target that supports them. The default scope covers uncommitted changes if present, otherwise the branch diff. `--scope working-tree`, `--scope branch` or `--base <ref>` selects the comparison. `--adversarial` runs a separate critique as a resumable task. Reviews support `readonly` (default) and `native`.
 
 ### Permissions and settings
 
@@ -46,13 +46,13 @@ The target validates `--model` and `--effort`. Pass the user's values unchanged.
 - Resume for work on the same feature or bug, changes following a review, or follow-up questions about earlier research. The agent keeps the context from its investigation.
 - Start fresh for unrelated work, independent or adversarial second opinions, parallel independent tasks, or a damaged, overlong or drifting session. An independent review avoids anchoring on the first answer.
 
-`oz run --target <name> --resume <job-id|session-uuid> "follow-up"` selects a specific session. `--resume-last` selects the latest resumable session for that target in the current host scope. Without a resume flag, the CLI starts fresh. Native review sessions are temporary and cannot be resumed.
+`oz run --target <name> --resume <job-id|session-uuid> -- "follow-up"` selects a specific session. `--resume-last` selects the latest resumable session for that target in the current host scope. Without a resume flag, the CLI starts fresh. Native review sessions are temporary and cannot be resumed.
 
 A resume keeps the session's last working directory, mode, network, added directories, model and effort unless overridden. An explicit mode resets network to that mode's default unless `--network` is also supplied. “Session in use” means another oz process is driving it. `oz status` lists running jobs and `--fresh` starts a separate session.
 
 ## Jobs
 
-A job started in the foreground ends with its oz process. If that process dies before recording completion, the job reads as `failed` with `orphaned`, and its session can still be resumed. `--background` detaches an oz worker and returns a job ID immediately.
+A job started in the foreground ends with its oz process. If that process dies before recording completion, the job reads as `failed` with `orphaned`. If the job already had a session, that can still be resumed. `--background` detaches an oz worker and returns a job ID immediately.
 
 - `oz sessions` lists recent jobs, one per line, with IDs and summaries.
 - `oz status [id]` shows progress. `oz status <id> --wait` waits for completion up to `--timeout-ms` (default 240000).
@@ -73,7 +73,7 @@ Listings cover the current host session. Outside a host session they cover jobs 
 
 ### Denials and questions
 
-After a denial, the final answer or the denial itself identifies the blocker. You decide whether you can resolve it or need to ask the user. Relay only what the user actually approved with `oz run --target <name> --resume <job-id> "what was approved and why"`. The automatic reviewer judges again and cannot tell whether the approval came from the user. The target's file says how far such an approval carries.
+After a denial, the final answer or the denial itself identifies the blocker. You decide whether you can resolve it or need to ask the user. Relay only what the user actually approved with `oz run --target <name> --resume <job-id> -- "what was approved and why"`. The automatic reviewer judges again and cannot tell whether the approval came from the user. The target's file says how far such an approval carries.
 
 Answer a question by resuming the job with the answer as the new prompt. The agent decides whether to wait or carry on after asking, so by the time you receive the question it may have acted on assumptions.
 

@@ -47,7 +47,7 @@ for (const [name, invocation] of Object.entries(commands)) {
   });
 }
 
-const hostVariable = /\bOZ_HOST|CLAUDE_|ANTIGRAVITY_|CODEX_/;
+const hostVariable = /\bOZ_(HOST|TRANSCRIPT)|CLAUDE_|ANTIGRAVITY_|CODEX_/;
 
 test("oz skill is host-neutral, hidden from the menu and fits the skill listing", () => {
   const { fields, body } = prompt("skills/oz/SKILL.md");
@@ -59,7 +59,7 @@ test("oz skill is host-neutral, hidden from the menu and fits the skill listing"
   assert.doesNotMatch(fields.description + body, /\/oz:/);
   assert.doesNotMatch(body, hostVariable);
   // Only the section on calling oz tells the hosts apart.
-  const [calling] = body.match(/^## Calling oz\n[\s\S]*?(?=^## )/m);
+  const [calling] = body.match(/^## Calling oz\r?\n[\s\S]*?(?=^## )/m);
   assert.match(calling, /Claude Code/);
   assert.doesNotMatch(body.replace(calling, ""), /Claude/);
 });
@@ -88,6 +88,7 @@ test("each host has a manifest of the same plugin and Codex loads no hooks", () 
   const [claude, agy, codex] = [".claude-plugin", ".antigravity-plugin", ".codex-plugin"].map(dir =>
     JSON.parse(fs.readFileSync(path.join(plugin, dir, "plugin.json"), "utf8")));
   assert.equal(claude.name, "oz");
+  assert.equal(claude.version, JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version);
   assert.deepEqual(agy, claude);
   // Without an empty hooks object Codex would load Claude Code's hooks/hooks.json.
   assert.deepEqual(codex, { ...claude, hooks: {} });

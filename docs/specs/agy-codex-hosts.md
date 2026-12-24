@@ -44,6 +44,8 @@
 | 按完整路径写的放行规则在两个宿主中生效，允许附加参数。命令带前导环境变量、`&&` 或 `$(…)` 时不匹配，仍需审批 | 实测 |
 | 一个目录可以同时放三份清单。有原生清单时 `agy` 不再转换 Claude Code 的命令 | 本地 |
 | Codex 清单中 `"hooks": {}` 使默认的 `hooks/hooks.json` 不加载，`[]` 不起作用 | 本地 |
+| Codex 默认只向主 Agent 列出 Skill 的名称和路径，不含描述（`omit_skill_descriptions`）。主 Agent 看到的是 `oz:oz`，其中没有 `agy` | 本地，`codex debug prompt-input` |
+| 从 0.2.1 升级后，`agy` 中转换出的 9 个命令和 Hook 消失，Codex 不再加载 Hook。`agy` 重新运行安装命令即可更新，Codex 只需 `codex plugin marketplace upgrade` | 本地，用本分支和改高的版本号 |
 | 从 GitHub 安装：`agy` 接受子目录 URL，Codex 接受现有的 `.claude-plugin/marketplace.json` | 本地，用 0.2.1 |
 
 ## 4. 改动
@@ -89,7 +91,7 @@
 - **触发**：描述里的“through a /oz:* command”改为不绑定宿主的说法。触发条件不变，仍是用户点名外部 Agent 或 oz。
 - **入口**：在 `agy` 和 Codex 中始终使用本 Skill 目录下 `../../bin/oz` 的绝对路径（Windows 为 `oz.cmd`），Claude Code 仍使用 `oz`。不能优先使用 `PATH` 里的 `oz`：它可能是从 Claude Code 终端继承来的另一个版本，也匹配不上按路径写的放行规则（H5）。
 - **沙箱**：说明 oz 需要网络、目标的登录状态和主目录下的任务记录，因此所有 oz 命令都要在终端沙箱外运行。只陈述事实和原因，是否放行由宿主决定。
-- **拆分**：`SKILL.md` 保留共用流程，包括以上三项。宿主差异移到 `references/host-<宿主>.md`，目标差异移到 `references/target-<目标>.md`。主 Agent 在会话中第一次委派前，读取自己的宿主和所选目标各一份。PRD 第 4 节要求 Skill 文案不绑定宿主，因此 `SKILL.md` 除入口一项外不提具体宿主。
+- **拆分**：`SKILL.md` 保留共用流程，包括以上三项。宿主差异移到 `references/host-<宿主>.md`，目标差异移到 `references/target-<目标>.md`。主 Agent 在会话中第一次委派前读取自己的宿主文件，第一次委派给某个目标前读取该目标的文件。PRD 第 4 节要求 Skill 文案不绑定宿主，因此 `SKILL.md` 除入口一项外不提具体宿主。
 
   [`agy` 修复 spec](agy-fixes.md) 曾因为要多读一个文件而决定不拆，当时只有一个宿主和两个目标。现在有三个宿主，下一批还会增加目标，不拆则每个会话都要带上无关宿主和目标的说明。
 - **长任务**（写入宿主文件）：`agy` 和 Codex 都能等待长命令，正常运行即可。退出宿主会中断任务，之后显示为 `failed`（`orphaned`），会话仍可续接。`--background` 的任务在退出后继续运行，直到完成或被 `oz cancel` 取消。
@@ -175,9 +177,11 @@ codex plugin add oz@oz
 2. 子 Agent 启动的任务出现在主会话的 `oz sessions` 中。
 3. 任务运行中退出宿主：外部 Agent 停止工作，任务显示为 `orphaned`，之后可以续接。
 4. 手动审批下加入 `oz setup` 打印的规则：四个子命令不再询问，`oz run` 仍询问，仓库里的 `./oz status` 仍询问。
-5. 从 0.2.1 升级：`agy` 中转换出的旧命令消失，Codex 不再加载 Claude Code 的 Hook。
+5. 从 0.2.1 升级：`agy` 中转换出的旧命令消失，Codex 不再加载 Claude Code 的 Hook。已在隔离的主目录中完成，见第 3 节。
 6. 在三个宿主中读取 `references/` 下的文件，不需要额外授权。如果需要，重新考虑 H4 的拆分。
 
 ## 7. 未决
 
 - macOS 和原生 Windows 未验证。
+- 在 Codex 中只点名 `agy` 而不提 oz 时，主 Agent 能否找到 Skill。README 建议同时提到 oz。
+- `agy` 的安装路径含空格时，打印的规则能否匹配。官方文档只说明按词匹配，没有说明规则中如何引用。不匹配时仍会询问用户。

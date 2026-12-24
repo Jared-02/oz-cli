@@ -58,9 +58,9 @@ test("setup in agy and Codex prints a rule for the path oz runs from, allowing f
 
   const codex = setup({ CODEX_THREAD_ID: "one" });
   assert.ok(codex.startsWith(plain + "\n\n"));
-  assert.ok(codex.includes(path.join(home, "codex", "rules", "oz.rules")));
-  assert.equal(codex.split("\n").at(-1),
-    `prefix_rule(pattern = ["${bin}", ["sessions","status","result","cancel"]], decision = "allow")`);
+  const [, where, ...rules] = codex.slice(plain.length + 2).split("\n");
+  assert.ok(where.includes(path.join(home, "codex", "rules", "oz.rules")));
+  assert.deepEqual(rules, [`prefix_rule(pattern = ["${bin}", ["sessions","status","result","cancel"]], decision = "allow")`]);
 
   const agy = setup({ ANTIGRAVITY_CONVERSATION_ID: "one" });
   assert.ok(agy.startsWith(plain + "\n\n"));
@@ -69,7 +69,9 @@ test("setup in agy and Codex prints a rule for the path oz runs from, allowing f
     permissions: { allow: ["sessions", "status", "result", "cancel"].map(name => `command(${bin} ${name})`) }
   });
 
-  assert.deepEqual(JSON.parse(setup({ CODEX_THREAD_ID: "one" }, "--json")), JSON.parse(setup({}, "--json")));
+  for (const name of ["CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID"]) {
+    assert.deepEqual(JSON.parse(setup({ [name]: "one" }, "--json")), JSON.parse(setup({}, "--json")));
+  }
 });
 
 test("no approval rule on Windows or outside agy and Codex", () => {

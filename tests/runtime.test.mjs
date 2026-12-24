@@ -442,7 +442,7 @@ for (const behavior of ["with-subagent", "with-late-subagent-message", "with-sub
 test("setup reuses the workspace broker and the broker receives only nested identity", () => {
   const { json, env, state, cwd } = fixture();
   Object.assign(env, { OZ_HOST: "claude", OZ_HOST_SESSION_ID: "host", OZ_TRANSCRIPT_PATH: "file", OZ_DEPTH: "1",
-    CODEX_SESSION_ID: "main", CODEX_THREAD_ID: "child" });
+    ANTIGRAVITY_ROOT_CONVERSATION_ID: "main", ANTIGRAVITY_CONVERSATION_ID: "child" });
   json(...task, "first");
   assert.deepEqual(state().env, { OZ_DEPTH: "2" });
   json("setup", "--target", "codex", "--cwd", cwd);
@@ -637,21 +637,7 @@ test("SessionEnd cancels only its jobs and preserves records, resume and the bro
   assert.equal(json("cancel").status, "cancelled");
 });
 
-test("SessionEnd cancels a job on an unknown target along with the others", async () => {
-  const { cwd, env, json } = fixture("interruptible-slow-task");
-  env.OZ_HOST_SESSION_ID = "owned";
-  const known = json(...task, "--background", "wait");
-  await waitFor(() => readJob(known.jobId).remoteTurnId);
-  const unknown = { ...readJob(known.jobId), id: "job-00000000", target: "future", pid: 2147483647 };
-  save(unknown);
-  const result = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
-    cwd, env, input: JSON.stringify({ session_id: "owned" })
-  });
-  assert.equal(result.status, 0, result.stderr);
-  for (const id of [known.jobId, unknown.id]) assert.equal(readJob(id).status, "cancelled", id);
-});
-
-test("SessionEnd stops unresponsive workers in parallel within the shared hook budget", async t => {
+test("SessionEnd stops unresponsive workers in parallel within the shared hook budget, also on an unknown target", async t => {
   const { cwd, env, json } = fixture();
   const preload = path.join(cwd, "hold.mjs");
   fs.writeFileSync(preload, `
@@ -671,6 +657,7 @@ test("SessionEnd stops unresponsive workers in parallel within the shared hook b
     return job;
   });
   await waitFor(() => jobs.every(job => fs.existsSync(path.join(cwd, String(job.pid)))));
+  save({ ...jobs[0], target: "future" });
   const result = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
     cwd, env, input: JSON.stringify({ session_id: "owned" }), timeout: 1500
   });
