@@ -1,6 +1,6 @@
 # Spec：Core 与宿主接入
 
-> 状态：现状文档，随 `scripts/core/`、`session-lifecycle-hook.mjs` 更新
+> 状态：现状文档，随 `scripts/core/`、`hosts.mjs`、`session-lifecycle-hook.mjs` 更新
 
 本文写跨文件的机制和理由。任务记录的字段和 Adapter 接口以 [`contract.d.ts`](../../plugins/oz/scripts/core/contract.d.ts) 为准，配置优先级和存储路径见 [README](../../README.md#configuration-and-state)。
 
@@ -18,7 +18,7 @@
 
 每个任务一个 JSON 文件，写入临时文件后以 rename 替换，列表靠扫描目录得到。不设集中索引，因为并行任务读改写同一个索引会互相覆盖，读到半写的索引还会丢失全部记录。
 
-记录全局存放，默认按宿主会话过滤。没有宿主会话时（普通终端，或外部 Agent 内的嵌套调用），只看同一工作区里同样没有宿主会话的任务。
+记录全局存放，默认按宿主会话过滤。没有宿主会话时（如普通终端），只看同一工作区里同样没有宿主会话的任务。
 
 ## 3. 单写者与取消
 
@@ -37,6 +37,11 @@
 
 ## 5. 宿主接入
 
-- `SessionStart` 向会话环境写入 `OZ_HOST`、`OZ_HOST_SESSION_ID`、`OZ_TRANSCRIPT_PATH`，并把插件的 `bin` 加入 `PATH`，这样 Skill 不必写死插件路径。
+Core 只从 `OZ_HOST`、`OZ_HOST_SESSION_ID` 和 `OZ_TRANSCRIPT_PATH` 读取宿主身份，由宿主接入写入：
+
+- **Claude Code**：`SessionStart` Hook 把它们写入会话环境，并把插件的 `bin` 加入 `PATH`，这样 Skill 不必写死插件路径。
+- **`agy` 和 Codex**：它们的 CLI 为每条命令设置自己的会话变量，所以不需要 Hook。入口 `oz.mjs` 在调用 Core 之前由 `hosts.mjs` 换成上述变量，并从环境中删除原生变量。优先取主会话的 ID，子 Agent 启动的任务才会出现在主会话的列表里。
+- **宿主互相嵌套**：在一个宿主的命令行里手动启动另一个时，两层变量会同时存在。原生变量优先于继承来的 `OZ_*`，`SessionStart` 则 `unset` 继承来的原生变量，所以涉及 Claude Code 的组合都归属正确。`agy` 与 Codex 互相启动时无法区分内外，按没有宿主会话处理：选到外层，不带 ID 的 `oz cancel` 就会取消外层会话的任务。
+
 - `SessionEnd` 按第 3 节的方式取消本会话未结束的任务。哪些原因不触发取消，见[修复 spec](codex-delegation-fixes.md) 的 F2。
-- 启动外部 Agent 时从环境中移除上述三个变量，只传 `OZ_DEPTH`。否则外部 Agent 再调用 `oz` 时，任务会记到上层会话名下，还可能被 `--resume-last` 选中。目标使用共享进程时，由 Adapter 保证深度按任务传入。
+- 启动外部 Agent 时，它的环境中没有上述三个变量，也没有上层的原生变量，只有 `OZ_DEPTH`。否则外部 Agent 再调用 `oz` 时，任务会记到上层会话名下，还可能被 `--resume-last` 选中。外部 Agent 的 CLI 会设置自己的会话变量，它再委派的任务归入它自己的会话。目标使用共享进程时，由 Adapter 保证深度按任务传入。

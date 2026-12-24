@@ -6,6 +6,7 @@ import { bashPath } from "./lib/process.mjs";
 import { registry } from "./core/registry.mjs";
 import { active, listJobs } from "./core/store.mjs";
 import { cancel } from "./core/jobs.mjs";
+import { sessionVariables } from "./hosts.mjs";
 
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const event = process.argv[2] ?? input.hook_event_name;
@@ -16,7 +17,8 @@ function quote(value) {
 }
 
 if (event === "SessionStart" && process.env.CLAUDE_ENV_FILE) {
-  const lines = ["export OZ_HOST=claude"];
+  // Left over when Claude Code was started inside another host.
+  const lines = ["unset " + sessionVariables.join(" "), "export OZ_HOST=claude"];
   if (sessionId) lines.push("export OZ_HOST_SESSION_ID=" + quote(sessionId));
   if (input.transcript_path) lines.push("export OZ_TRANSCRIPT_PATH=" + quote(input.transcript_path));
   lines.push('export PATH=' + quote(bashPath(process.env.CLAUDE_PLUGIN_ROOT) + "/bin") + ':"$PATH"');

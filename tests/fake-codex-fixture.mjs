@@ -315,7 +315,7 @@ if (args[0] !== "app-server") {
 fs.appendFileSync(STATE_PATH + ".pids", process.pid + "\\n");
 const bootState = loadState();
 bootState.env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  ["OZ_HOST", "OZ_HOST_SESSION_ID", "OZ_TRANSCRIPT_PATH", "OZ_DEPTH"].includes(key)));
+  /^(OZ_(HOST|HOST_SESSION_ID|TRANSCRIPT_PATH|DEPTH)$|ANTIGRAVITY_|CODEX_(SESSION|THREAD)_)/.test(key)));
 
 bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
 saveState(bootState);

@@ -1,6 +1,8 @@
 import { main } from "./core/cli.mjs";
 import { registry } from "./core/registry.mjs";
+import { adoptSession } from "./hosts.mjs";
 
+adoptSession(process.env);
 const argv = process.argv.slice(2);
 const json = argv.slice(0, argv.includes("--") ? argv.indexOf("--") : argv.length).includes("--json");
 try {

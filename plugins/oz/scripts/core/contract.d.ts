@@ -52,7 +52,7 @@ export interface PendingQuestion {
 export interface JobRecord {
   id: string;
   host: string;
-  /** Null outside a host session: a plain terminal, or oz called by an external agent. */
+  /** Null outside a host session, as in a plain terminal. An external agent that calls oz is a host with its own session. */
   hostSessionId: string | null;
   target: string;
   jobClass: "task" | "review";

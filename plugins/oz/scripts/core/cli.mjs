@@ -126,7 +126,7 @@ export async function main([command, ...args], registry) {
     repeatable: command === "run" ? ["add-dir"] : [],
     booleanOptions: ["json", ...flags]
   });
-  const hostSessionId = options["host-session"] ?? process.env.OZ_HOST_SESSION_ID ?? null;
+  const hostSessionId = options["host-session"] ?? (process.env.OZ_HOST_SESSION_ID || null);
   let cwd = path.resolve(options.cwd ?? ".");
   let workspaceRoot = resolveWorkspaceRoot(cwd);
   const scope = job => inScope(job, hostSessionId, workspaceRoot);

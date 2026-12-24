@@ -25,7 +25,7 @@ const scenario = ${JSON.stringify(scenario)};
 const record = entry => fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(entry) + "\\n");
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const argv = process.argv.slice(2);
-record({ argv, pid: process.pid, cwd: process.cwd(), env: Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("OZ_"))) });
+record({ argv, pid: process.pid, cwd: process.cwd(), env: Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(OZ|ANTIGRAVITY|CODEX_(SESSION|THREAD))_/.test(key))) });
 
 if (argv[0] === "--version") {
   console.log("1.6.2");

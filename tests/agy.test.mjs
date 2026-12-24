@@ -646,11 +646,17 @@ test("a background job reports the ineffective network setting next to agy's own
 
 test("agy gets the delegation depth and no host identity", () => {
   const { env, json, log } = fixture();
-  Object.assign(env, { OZ_HOST: "claude", OZ_HOST_SESSION_ID: "outer", OZ_TRANSCRIPT_PATH: "transcript", OZ_DEPTH: "1" });
+  Object.assign(env, { OZ_HOST: "claude", OZ_HOST_SESSION_ID: "outer", OZ_TRANSCRIPT_PATH: "transcript", OZ_DEPTH: "1",
+    CODEX_SESSION_ID: "main", CODEX_THREAD_ID: "child" });
   assert.equal(json(...task, "go").status, "completed");
-  for (const entry of log().filter(entry => entry.argv)) {
-    assert.equal(entry.env.OZ_DEPTH, "2");
-    assert.ok(Object.keys(entry.env).every(key => !/HOST|TRANSCRIPT/.test(key)));
+  const { jobId } = json(...task, "--background", "go");
+  assert.equal(json("status", jobId, "--wait").status, "completed");
+  assert.equal(readJob(jobId).hostSessionId, "main");
+  const calls = log().filter(entry => entry.argv);
+  assert.equal(calls.filter(entry => entry.argv[0] === "acp").length, 2);
+  for (const { env } of calls) {
+    assert.equal(env.OZ_DEPTH, "2");
+    assert.deepEqual(Object.keys(env).filter(key => /HOST|TRANSCRIPT|^CODEX|^ANTIGRAVITY/.test(key)), []);
   }
 });
 
