@@ -59,13 +59,14 @@ codex plugin add oz@oz
 
 ### Using oz from agy and Codex
 
-There are no `/oz:*` commands here. Ask in plain words, as in “have Codex fix the login bug”. In Codex, mention oz as well, as in “use oz to have agy fix the login bug”: Codex shows its agent the names of installed skills without their descriptions, so `agy` alone may not lead it to oz. This was verified with the `agy` 1.6.3 and Codex 0.179.0 CLIs on Linux (WSL2). The desktop apps and IDE extensions are untested.
+There are no `/oz:*` commands here. Ask in plain words, as in “have Codex fix the login bug”. In Codex, mention oz as well, as in “use oz to have agy fix the login bug”: Codex shows its agent the names of installed skills without their descriptions, and when we named only `agy`, it ran `agy` directly instead of oz. This was verified with the `agy` 1.6.3 and Codex 0.180.0 CLIs on Linux (WSL2). The desktop apps and IDE extensions are untested.
 
-oz runs outside the host's terminal sandbox, because it needs the network, the target's login and its own job records. With automatic approval you should not be asked. If you approve commands by hand, you are asked for every oz call. To allow the calls that only look at jobs or stop them, have the agent run `oz setup` and add the rule it prints:
+oz runs outside the host's terminal sandbox, because it needs the network, the target's login and its own job records. With automatic approval Codex did not ask in our tests, while `agy` passed some oz calls on to the user. If you approve commands by hand, you are asked for every oz call. To allow the calls that only look at jobs or stop them, have the agent run `oz setup` and add the rule it prints:
 
 - The rule names the full path of the installed `oz` and covers `sessions`, `status`, `result` and `cancel`. A rule for the bare name `oz` would also allow a file called `oz` in a repository, and a sandboxed agent can write one.
 - `result` and `cancel` take the ID of any job. With the rule in place, an agent in one repository can read results and logs from another, or cancel another session's job, without asking you.
 - The Codex path contains the version, so run `oz setup` again after an update. The `agy` path stays the same.
+- The “always allow” choices in an `agy` prompt for an oz command cover every oz subcommand, `run` included.
 - Native Windows gets no rule. There `oz.cmd` could start a `node.cmd` from the workspace.
 - Allowing `oz run` as well is up to you, but a rule sees only the start of a command. It cannot exclude `--mode full`, `--cwd` or `--add-dir`, so it lets the host's agent start another agent without any sandbox and without asking you.
 

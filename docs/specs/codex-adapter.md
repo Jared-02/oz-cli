@@ -17,7 +17,7 @@
 - **`auto`**：网络和可写目录在线程配置、`turn/start.sandboxPolicy` 两处都能设置，oz 用后者。`sandboxPolicy` 会整体替换用户配置，所以要先用 `config/read` 取出已有的 `writable_roots` 再合并。
 - **`readonly`**：网络只能由 `turn/start.sandboxPolicy` 设置，线程配置没有对应项。只读沙箱也没有可写目录的概念。
 - **`native`**：权限字段全部传 `null`。用户另外传了 `--network` 或 `--add-dir` 时写入线程配置，只在用户配置的沙箱是 `workspace-write` 时起作用。
-- **继承**：`<repo>/.codex/config.toml` 只在用户信任该项目时由 Codex 加载。
+- **继承**：`<repo>/.codex/config.toml` 只在用户信任该项目时由 Codex 加载。实测 oz 以 `auto` 在一个新仓库里委派后，Codex 0.180.0 自己把该仓库以 `trusted` 写入 `~/.codex/config.toml`，此后就会加载仓库里的配置。`readonly` 没有单独验证。
 - **原生审查**：`review/start` 不接受沙箱参数，网络沿用线程沙箱，默认关闭，联网请求由 auto reviewer 判断。oz 为它建立临时线程，因此不能续接。
 
 实测中 auto reviewer 相当保守：任务上下文表明只读时，写操作不会被放行。
