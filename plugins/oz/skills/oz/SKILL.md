@@ -52,7 +52,7 @@ A resume keeps the session's last working directory, mode, network, added direct
 
 ## Jobs
 
-A job started in the foreground ends with its oz process. If that process dies before recording completion, the job reads as `failed` with `orphaned`. If the job already had a session, that can still be resumed. `--background` detaches an oz worker and returns a job ID immediately.
+A job started in the foreground ends with its oz process. If that process dies before recording completion, the job reads as `failed` with `orphaned`. It can still be resumed unless it had no session yet or was a native review. `--background` detaches an oz worker and returns a job ID immediately.
 
 - `oz sessions` lists recent jobs, one per line, with IDs and summaries.
 - `oz status [id]` shows progress. `oz status <id> --wait` waits for completion up to `--timeout-ms` (default 240000).

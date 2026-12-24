@@ -69,7 +69,7 @@ oz runs outside the host's terminal sandbox, because it needs the network, the t
 - Native Windows gets no rule. There `oz.cmd` could start a `node.cmd` from the workspace.
 - Allowing `oz run` as well is up to you, but a rule sees only the start of a command. It cannot exclude `--mode full`, `--cwd` or `--add-dir`, so it lets the host's agent start another agent without any sandbox and without asking you.
 
-Exiting `agy` or Codex ends the oz commands it is running. Their jobs show as `failed` (`orphaned`), and a session that had already started can be resumed. Jobs started with `--background` keep running until they finish or you cancel them.
+Exiting `agy` or Codex ends the oz commands it is running. Their jobs show as `failed` (`orphaned`), and can be resumed unless they had no session yet or were native reviews. Jobs started with `--background` keep running until they finish or you cancel them.
 
 ## Commands
 

@@ -56,8 +56,7 @@ test("oz skill is host-neutral, hidden from the menu and fits the skill listing"
   assert.equal(fields["allowed-tools"], "Bash(oz *)");
   assert.ok(fields.description);
   assert.ok((fields.description + (fields.when_to_use ?? "")).length <= 1536);
-  assert.doesNotMatch(fields.description + body, /\/oz:/);
-  assert.doesNotMatch(body, hostVariable);
+  for (const pattern of [/\/oz:/, hostVariable]) assert.doesNotMatch(fields.description + body, pattern);
   // Only the section on calling oz tells the hosts apart.
   const [calling] = body.match(/^## Calling oz\r?\n[\s\S]*?(?=^## )/m);
   assert.match(calling, /Claude Code/);
