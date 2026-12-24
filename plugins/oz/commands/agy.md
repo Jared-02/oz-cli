@@ -8,6 +8,6 @@ allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" *)
 Use the Bash tool to run `node "${CLAUDE_PLUGIN_ROOT}/scripts/oz.mjs" run --target agy` with the flags and task below. Pass flags and values as separate shell words and quote the task as one literal argument after `--`.
 
 agy receives only the prompt and the repository. It cannot see this conversation.
-The oz skill covers resuming or starting fresh, foreground and background runs, result fields, denials and questions, and where agy differs from Codex.
+The oz skill covers resuming or starting fresh, result fields, denials and questions. In its `references/` directory, `host-claude.md` covers foreground and background runs and `target-agy.md` covers what is specific to agy.
 
 $ARGUMENTS

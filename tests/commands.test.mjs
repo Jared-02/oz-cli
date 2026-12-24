@@ -4,6 +4,8 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { registry } from "../plugins/oz/scripts/core/registry.mjs";
+import { hosts } from "../plugins/oz/scripts/hosts.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const plugin = path.join(root, "plugins", "oz");
@@ -45,6 +47,8 @@ for (const [name, invocation] of Object.entries(commands)) {
   });
 }
 
+const hostVariable = /\bOZ_HOST|CLAUDE_|ANTIGRAVITY_|CODEX_/;
+
 test("oz skill is host-neutral, hidden from the menu and fits the skill listing", () => {
   const { fields, body } = prompt("skills/oz/SKILL.md");
   assert.equal(fields.name, "oz");
@@ -52,7 +56,26 @@ test("oz skill is host-neutral, hidden from the menu and fits the skill listing"
   assert.equal(fields["allowed-tools"], "Bash(oz *)");
   assert.ok(fields.description);
   assert.ok((fields.description + (fields.when_to_use ?? "")).length <= 1536);
-  assert.doesNotMatch(body, /\$\{CLAUDE_/);
+  assert.doesNotMatch(fields.description + body, /\/oz:/);
+  assert.doesNotMatch(body, hostVariable);
+  // Only the section on calling oz tells the hosts apart.
+  const [calling] = body.match(/^## Calling oz\n[\s\S]*?(?=^## )/m);
+  assert.match(calling, /Claude Code/);
+  assert.doesNotMatch(body.replace(calling, ""), /Claude/);
+});
+
+test("every host and target has its own reference file, and target files name no host feature", () => {
+  const dir = path.join(plugin, "skills/oz/references");
+  const files = [
+    ...["claude", ...hosts.map(({ id }) => id)].map(id => `host-${id}.md`),
+    ...registry.map(({ id }) => `target-${id}.md`)
+  ];
+  assert.deepEqual(fs.readdirSync(dir).sort(), files.sort());
+  for (const file of files.filter(name => name.startsWith("target-"))) {
+    const source = fs.readFileSync(path.join(dir, file), "utf8");
+    assert.doesNotMatch(source, /\/oz:|Claude/, file);
+    assert.doesNotMatch(source, hostVariable, file);
+  }
 });
 
 test("only SessionStart and SessionEnd are registered", () => {
