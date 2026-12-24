@@ -13,7 +13,7 @@ import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { isAlive } from "../plugins/oz/scripts/lib/process.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "../plugins/oz/scripts/adapters/codex/app-server.mjs";
 import { ensureBrokerSession, loadBrokerSession, sendBrokerShutdown } from "../plugins/oz/scripts/adapters/codex/broker-lifecycle.mjs";
-import { listJobs, readJob } from "../plugins/oz/scripts/core/store.mjs";
+import { listJobs, readJob, save } from "../plugins/oz/scripts/core/store.mjs";
 import { sessionVariables } from "../plugins/oz/scripts/hosts.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "oz");
@@ -635,6 +635,20 @@ test("SessionEnd cancels only its jobs and preserves records, resume and the bro
   await waitFor(() => readJob(again.jobId).remoteTurnId);
   assert.equal(readJob(first.jobId).remoteSessionId, readJob(again.jobId).remoteSessionId);
   assert.equal(json("cancel").status, "cancelled");
+});
+
+test("SessionEnd cancels a job on an unknown target along with the others", async () => {
+  const { cwd, env, json } = fixture("interruptible-slow-task");
+  env.OZ_HOST_SESSION_ID = "owned";
+  const known = json(...task, "--background", "wait");
+  await waitFor(() => readJob(known.jobId).remoteTurnId);
+  const unknown = { ...readJob(known.jobId), id: "job-00000000", target: "future", pid: 2147483647 };
+  save(unknown);
+  const result = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
+    cwd, env, input: JSON.stringify({ session_id: "owned" })
+  });
+  assert.equal(result.status, 0, result.stderr);
+  for (const id of [known.jobId, unknown.id]) assert.equal(readJob(id).status, "cancelled", id);
 });
 
 test("SessionEnd stops unresponsive workers in parallel within the shared hook budget", async t => {
