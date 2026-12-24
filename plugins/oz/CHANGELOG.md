@@ -1,6 +1,15 @@
 <!-- Modified for oz. -->
 # Changelog
 
+## 0.3.0
+
+- oz can be installed in Antigravity (`agy`) and Codex as well as Claude Code. Ask in plain words: `agy` can hand work to Codex, and Codex to `agy` (preview). In Codex, mention oz in the request. The README has the install commands.
+- Jobs belong to the `agy` or Codex session that started them, including jobs from its subagents.
+- In `agy` and Codex, `oz setup` prints an optional approval rule for `sessions`, `status`, `result` and `cancel`. It does not change your configuration.
+- Every command first checks that it can write to the state directory. If it cannot, it names the directory and the cause and suggests retrying outside the terminal sandbox.
+- `oz cancel` and exiting Claude Code also stop jobs on a target that the installed version does not know.
+- If you installed 0.2.1 in `agy`, run the install command again. In Codex, run `codex plugin marketplace upgrade oz`. This removes the commands and hooks that did not work there.
+
 ## 0.2.1
 
 All of these concern `agy` tasks.
